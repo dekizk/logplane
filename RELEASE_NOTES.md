@@ -1,6 +1,29 @@
 # Release notes
 
-## Unreleased
+## v0.15.0 — 2026-11-27
+
+Tool-call approvals, and a set of changes that let work survive the things
+that interrupt a long unattended run: usage limits, a coordinator restart, a
+sleeping laptop, a hung agent, and a worker being stopped.
+
+New events and fields are additive: the approval topics, `agent.stopping`,
+`agent.stopped`, and the optional `lease_policy`, `retry_after_seconds` and
+`released` fields. Histories written by earlier releases replay unchanged.
+There are no executor-wire, database, backup, or configuration format
+changes.
+
+Behaviour that changes on upgrade:
+
+- A bare `logplane submit` now gets the bus's default of two retries, not
+  zero. Pass `--max-retries 0` for the old behaviour.
+- For new tasks, losing a worker counts against its own allowance of three and
+  no longer uses up a retry.
+- Workers exit with a non-zero status when they stop over a failure (75 when
+  the bus could not be reached, 1 otherwise), and treat `SIGTERM` like Ctrl-C.
+- `SubprocessExecutor` and the CLI adapter run the command in its own session
+  and stop its whole process group when an attempt ends.
+- The bus refuses a decision or approval recorded under the name of the
+  worker that asked for it.
 
 - **Planning no longer slows down with the square of the backlog.** One
   coordinator planning pass, which runs after every event including
