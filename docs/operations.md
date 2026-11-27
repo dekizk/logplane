@@ -35,8 +35,8 @@ an `assignment_id`; the worker includes that assignment and its process
 `instance_id` in every subsequent lifecycle event. The server also generates a
 `correlation_id` for the root task and propagates it through the resulting
 event chain. New tasks store their retry policy in the event itself.
-`logplane submit` defaults to no automatic retries unless `--max-retries` is
-supplied; direct event publishers retain the server default. New tasks also
+`logplane submit` leaves the policy to the server default (two retries)
+unless `--max-retries` is supplied, as direct event publishers do. New tasks also
 materialize immutable `normal` priority unless the publisher selects another
 class. Before assigning the first task in a new workflow, the PM records the
 configured workflow-concurrency default as `workflow.policy_set`; the generated
@@ -261,6 +261,10 @@ Raw publishers set `payload.retry_policy`, for example `{"max_retries": 2}`.
 allows only the initial attempt. The server materializes
 `LOGPLANE_MAX_RETRIES` (default `2`) when the caller omits the policy, so a
 later process configuration change cannot alter replayed task behavior.
+`logplane submit` and `logplane supersede` omit it unless `--max-retries` is
+given, so they get that default too; `LOGPLANE_MAX_RETRIES` is read by the bus,
+so set it where `logplane up` runs. Until v0.14.1 these two commands sent `0`
+when the flag was absent.
 Historical tasks that predate this field remain unlimited rather than being
 silently assigned a new policy.
 

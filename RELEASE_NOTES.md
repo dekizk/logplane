@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **`logplane submit` no longer forces zero retries.** Without
+  `--max-retries`, `submit` and `supersede` used to record a policy of 0,
+  overriding the bus default of 2 (`LOGPLANE_MAX_RETRIES`). A task submitted
+  from the command line therefore failed on its first retryable failure, such
+  as a usage limit or an attempt timeout, instead of waiting and retrying.
+  They now leave the policy out and the bus records its default. **This
+  changes what a bare `logplane submit` does:** pass `--max-retries 0` for the
+  old behaviour. Tasks already recorded keep the policy they were created
+  with.
+
 - **A worker stopped on purpose hands its work back at once.** A worker
   stopped with Ctrl-C or `SIGTERM` now publishes `agent.stopping` if it has
   work running, so it is sent nothing more, cancels its attempts, and

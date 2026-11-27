@@ -231,9 +231,9 @@ logplane submit "Write docs" --depends-on 1                         # task 3
 logplane submit "Ship it" --depends-on 2 --depends-on 3             # task 4
 ```
 
-A retryable failure consumes one retry, and `submit` defaults to no retries.
-If you plan to use `--fail`, submit with `--max-retries 2` (or higher) so the
-next attempt is allowed; otherwise the task correctly ends `failed`. Losing a
+A retryable failure consumes one retry. A task gets two retries unless you say
+otherwise, so a task that `--fail` fails once is simply tried again; submit
+with `--max-retries 0` to see it end `failed` on the first failure. Losing a
 worker mid-task is counted separately: a task survives three lost workers by
 default before it fails.
 
