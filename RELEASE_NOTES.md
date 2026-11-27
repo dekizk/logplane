@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Planning no longer slows down with the square of the backlog.** One
+  coordinator planning pass, which runs after every event including
+  heartbeats, took about 2 seconds with 3,000 open tasks and every worker
+  busy; it now takes about 7 milliseconds. A burst of submissions, each a
+  workflow of its own, was similarly affected. Scheduling decisions are
+  unchanged. See `benchmarks/PLANNING_RESULTS.md`.
+
 - **`logplane submit` no longer forces zero retries.** Without
   `--max-retries`, `submit` and `supersede` used to record a policy of 0,
   overriding the bus default of 2 (`LOGPLANE_MAX_RETRIES`). A task submitted

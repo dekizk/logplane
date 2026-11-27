@@ -25,6 +25,7 @@ from logplane.projection import (
     PMState,
     PROJECTION_TOPICS,
     TASK_TERMINAL_STATUSES,
+    TaskRecord,
     apply_event,
     dependency_terminal_event_id,
     lease_allowance_exhausted,
@@ -604,10 +605,20 @@ def plan_next_emission(
 
     if default_workflow_max_active_assignments is not _UNSET_POLICY_DEFAULT:
         workflows_needing_policy = set()
+        # Each workflow's first task, found in the same read of the tasks. A
+        # burst of submissions is one new workflow per task, so looking each
+        # one's first task up separately made this pass quadratic.
+        first_task: dict[str, TaskRecord] = {}
         for task in state.tasks.values():
+            if task.correlation_id is None:
+                continue
+            earliest = first_task.get(task.correlation_id)
+            if earliest is None or (task.created_event_id or task.task_id) < (
+                earliest.created_event_id or earliest.task_id
+            ):
+                first_task[task.correlation_id] = task
             if (
-                task.correlation_id is None
-                or task.ownership_owner != "agent-bus"
+                task.ownership_owner != "agent-bus"
                 or task.status in TASK_TERMINAL_STATUSES
             ):
                 continue
@@ -616,14 +627,7 @@ def plan_next_emission(
                 continue
             workflows_needing_policy.add(task.correlation_id)
         policy_candidates = {
-            correlation_id: min(
-                (
-                    task
-                    for task in state.tasks.values()
-                    if task.correlation_id == correlation_id
-                ),
-                key=lambda task: task.created_event_id or task.task_id,
-            )
+            correlation_id: first_task[correlation_id]
             for correlation_id in workflows_needing_policy
         }
         if policy_candidates:
