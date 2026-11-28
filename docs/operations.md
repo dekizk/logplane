@@ -318,11 +318,18 @@ stopped or been given up on.
 
 A worker that stops itself over a failure, including an unexpected
 event-stream error, announces the stop as `requested: false` if the bus is
-reachable. Its work is also handed back at once,
-but an attempt it had already started counts as a lost worker; one it had not
-started never does. If the announcements cannot be delivered, or the worker
-is killed outright (`SIGKILL`, a crash, a power cut), nothing is announced
-and the lease rules above apply as before.
+reachable. Its work is also handed back at once, but counts as a lost worker,
+whether or not the attempt had started: a task that makes every worker stop
+itself must still run out of allowance and end.
+
+One kind of attempt is never counted, however its worker went away. The
+coordinator may record an assignment just after the worker it chose has said
+it is stopping, has stopped, or has been restarted. That process takes no new
+work, so the attempt could not have run, and it is handed back free of charge.
+
+If the announcements cannot be delivered, or the worker is killed outright
+(`SIGKILL`, a crash, a power cut), nothing is announced and the lease rules
+above apply as before.
 
 The coordinator also avoids expiring leases it cannot judge. Old heartbeats
 mean it was not watching, not that workers died, in three cases: when it

@@ -105,6 +105,11 @@ class TaskRecord:
     # because the worker record is replaced when the name registers again,
     # which can happen before the PM has handed this assignment back.
     assignee_stop_requested: Optional[bool] = None
+    # True when the current assignment was recorded for a process that had
+    # already said it was stopping, had stopped, or had been replaced. That
+    # process took no new work from then on, so unless the attempt somehow
+    # started, it could never have run and the task is not to blame for it.
+    assignment_undeliverable: bool = False
     assignment_id: Optional[str] = None
     assignment_event_id: Optional[int] = None
     assignment_policy_event_id: Optional[int] = None
@@ -672,6 +677,7 @@ def _clear_active_assignment(task: TaskRecord) -> None:
     task.assignee = None
     task.worker_instance_id = None
     task.assignee_stop_requested = None
+    task.assignment_undeliverable = False
     task.assignment_id = None
     task.assignment_event_id = None
 
@@ -1636,6 +1642,11 @@ def _apply_task_assigned(
         and worker.instance_id == worker_instance_id
         and worker.stopped_event_id is not None
         else None
+    )
+    task.assignment_undeliverable = worker is not None and (
+        worker.instance_id != worker_instance_id
+        or worker.stopping_event_id is not None
+        or worker.stopped_event_id is not None
     )
     task.assignment_id = assignment_id
     task.assignment_event_id = event_id

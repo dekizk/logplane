@@ -394,14 +394,17 @@ class WorkerRuntime:
                     stop_event=self.stop_event,
                     **options,
                 )
-            for event in stream:
-                if self.stop_event.is_set():
-                    break
-                self.process_event(event)
-                if self.stop_event.is_set():
-                    # Do not request another blocking SSE item after an
-                    # admission/dependency error has already stopped us.
-                    break
+            # A stop requested before run() must not wait for the event
+            # source to produce something first; it may have nothing to say.
+            if not self.stop_event.is_set():
+                for event in stream:
+                    if self.stop_event.is_set():
+                        break
+                    self.process_event(event)
+                    if self.stop_event.is_set():
+                        # Do not request another blocking SSE item after an
+                        # admission/dependency error has already stopped us.
+                        break
             completed_normally = not self.stop_event.is_set()
         except Exception as exc:
             # An unhandled stream/dispatch error is not an operator stop.

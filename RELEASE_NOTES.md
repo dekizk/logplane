@@ -1,6 +1,6 @@
 # Release notes
 
-## v0.15.0 — 2026-11-27
+## v0.15.0 — 2026-11-28
 
 Tool-call approvals, and a set of changes that let work survive the things
 that interrupt a long unattended run: usage limits, a coordinator restart, a
@@ -9,7 +9,9 @@ sleeping laptop, a hung agent, and a worker being stopped.
 New events and fields are additive: the approval topics, `agent.stopping`,
 `agent.stopped`, and the optional `lease_policy`, `retry_after_seconds` and
 `released` fields. Histories written by earlier releases replay unchanged.
-There are no executor-wire, database, backup, or configuration format
+The executor envelope and protocol version are unchanged; an executor's
+retryable-failure outcome may now carry an optional `retry_after_seconds`,
+which v0.14.1 ignored. There are no database, backup, or configuration format
 changes.
 
 Behaviour that changes on upgrade:
@@ -30,7 +32,9 @@ Behaviour that changes on upgrade:
   heartbeats, took about 2 seconds with 3,000 open tasks and every worker
   busy; it now takes about 7 milliseconds. A burst of submissions, each a
   workflow of its own, was similarly affected. Scheduling decisions are
-  unchanged. See `benchmarks/PLANNING_RESULTS.md`.
+  unchanged. The measurements use four workers; with free slots a pass still
+  checks each eligible task against each worker. See
+  `benchmarks/PLANNING_RESULTS.md`.
 
 - **`logplane submit` no longer forces zero retries.** Without
   `--max-retries`, `submit` and `supersede` used to record a policy of 0,
@@ -40,7 +44,9 @@ Behaviour that changes on upgrade:
   They now leave the policy out and the bus records its default. **This
   changes what a bare `logplane submit` does:** pass `--max-retries 0` for the
   old behaviour. Tasks already recorded keep the policy they were created
-  with.
+  with. `--max-retries 0` disables retries after a reported failure only: a
+  lost or stopped worker can still lead to another attempt, so it is not a
+  way to make a task run at most once.
 
 - **A worker stopped on purpose hands its work back at once.** A worker
   stopped with Ctrl-C or `SIGTERM` now publishes `agent.stopping` if it has
@@ -53,9 +59,10 @@ Behaviour that changes on upgrade:
   the lease to run out (20 seconds by default, and for as long as a cancelled
   executor took to finish) and each stop used one of the task's three lost
   workers. The executor and its cancel/close hooks share a single 10-second
-  grace period. An assignment recorded after its worker had already been
-  replaced is handed back without spending an allowance; an unexpected stream
-  error is not a requested stop. `WorkerRuntime.stop()` now returns at once
+  grace period. An assignment recorded after its worker had already begun
+  stopping, stopped or been replaced is handed back without spending an
+  allowance; an unexpected stream error is not a requested stop, and a worker
+  that stops itself over a failure counts as a lost worker for what it held. `WorkerRuntime.stop()` now returns at once
   and does the hand-back in the background, so it no longer waits for
   executors. `task.assignment_expired` gains an optional `released`
   flag, `logplane workers` shows `stopping` and `stopped`, and

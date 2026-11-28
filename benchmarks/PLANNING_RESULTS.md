@@ -34,8 +34,11 @@ Before, each pass grew with the square of the open tasks: for every open task
 the planner scanned every task again to learn its workflow's active count,
 budget and first task, and every worker's load. It now reads the tasks once
 per pass into a `PlanningIndex`, returns early when no worker has a free slot,
-and finds each new workflow's first task in the same read. A pass is linear in
-the number of tasks. The rules are unchanged: `tests/test_planning_index.py`
+and finds each new workflow's first task in the same read. For the workload
+measured here, a fixed handful of workers, a pass now grows in step with the
+number of tasks. It is not linear in general: when workers have free slots,
+each eligible task is still checked against each worker, so the cost is tasks
+times workers. The rules are unchanged: `tests/test_planning_index.py`
 compares the indexed answers and the planner's choice with the scanned ones
 across several thousand generated states.
 
@@ -51,7 +54,8 @@ What this does not show:
   63 s after submission before, 52 s after). Run the large fan-out trial on
   real hardware before drawing conclusions about throughput.
 - **Settling is still one emission per pass.** A burst of N new workflows
-  takes N passes, each now linear, so the whole burst is still quadratic.
+  takes N passes, each proportional to N, so the whole burst is still
+  quadratic.
 - **Replay and admission.** The reducer still scans tasks when it applies an
   assignment (`agent_limit_reached`, workflow limits and budgets), so replay
   of a long history with many assignments has not been made linear. The

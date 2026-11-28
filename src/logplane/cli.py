@@ -211,7 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     submit.add_argument(
         "--max-retries", type=_nonnegative_int, default=None,
-        help="retries after the first attempt (default: the bus's own default, LOGPLANE_MAX_RETRIES, normally 2); 0 allows one attempt only",
+        help="automatic retries after a reported execution failure (default: the bus's own default, LOGPLANE_MAX_RETRIES, normally 2); 0 disables them. A lost or stopped worker is handled separately and can still lead to another attempt",
     )
     submit.add_argument(
         "--priority",
@@ -253,7 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
     supersede.add_argument("--capability", action="append", default=[])
     supersede.add_argument(
         "--max-retries", type=_nonnegative_int, default=None,
-        help="retries after the first attempt (default: the bus's own default, LOGPLANE_MAX_RETRIES, normally 2); 0 allows one attempt only",
+        help="automatic retries after a reported execution failure (default: the bus's own default, LOGPLANE_MAX_RETRIES, normally 2); 0 disables them. A lost or stopped worker is handled separately and can still lead to another attempt",
     )
     supersede.add_argument(
         "--priority", choices=TASK_PRIORITY_CLASSES, default=DEFAULT_TASK_PRIORITY
