@@ -299,3 +299,189 @@ class AttemptTimeoutTests(RuntimeTestCase):
         self.assertEqual([2], [e["payload"]["task_id"] for e in published(bus, "task.completed")])
         self.assertEqual(0, runtime.exit_code)
         self.assertFalse(any("did not stop within" in line for line in self.messages))
+
+    def test_retiring_after_an_abandoned_attempt_keeps_heartbeating_for_sibling_work(self):
+        # With capacity > 1, retiring over one stuck attempt must keep the
+        # lease alive while sibling tasks are being cancelled and winding down.
+        release_stuck = threading.Event()
+        task1_timed_out = threading.Event()
+        sibling_running = threading.Event()
+        sibling_cancelled = threading.Event()
+        abandoned_seen = threading.Event()
+        stopped_seen = threading.Event()
+        beats_during_sibling_cleanup = []
+        heartbeat_alive_at_report = []
+
+        class Mixed:
+            def execute(self, assignment):
+                if assignment.task_id == 1:
+                    release_stuck.wait(10)
+                    return Completed("far too late")
+                sibling_running.set()
+                sibling_cancelled.wait(5)
+                time.sleep(0.08)  # cooperative clean-up while lease must hold
+                return RetryableFailure("cancelled", "stopped")
+
+            def cancel(self, assignment_id):
+                if assignment_id == "task:1:attempt:1":
+                    task1_timed_out.set()
+                elif assignment_id == "task:2:attempt:1":
+                    sibling_cancelled.set()
+
+        class Bus(FakeBus):
+            def publish(self, topic, payload, **kwargs):
+                if topic == "agent.stopping":
+                    abandoned_seen.set()
+                if topic == "task.attempt_failed" and payload["task_id"] == 1:
+                    heartbeat_alive_at_report.append(not runtime._heartbeat_stop.is_set())
+                if topic == "agent.heartbeat" and abandoned_seen.is_set():
+                    beats_during_sibling_cleanup.append(time.monotonic())
+                result = super().publish(topic, payload, **kwargs)
+                if topic == "agent.stopped":
+                    stopped_seen.set()
+                return result
+
+        bus = Bus()
+        runtime = WorkerRuntime(
+            bus, name="alice", instance_id="alice-1", executor=Mixed(), capacity=2,
+            heartbeat_seconds=0.02, publish_retry_seconds=0.01,
+            attempt_timeout_seconds=0.25, log=lambda msg: None,
+        )
+
+        def events():
+            yield assigned_event(task_id=1, event_id=10)
+            # Start task 2 after task 1 has timed out so task 2 is still well
+            # within its own timeout when task 1 is abandoned.
+            self.assertTrue(task1_timed_out.wait(2))
+            yield assigned_event(task_id=2, event_id=11)
+            self.assertTrue(sibling_running.wait(2))
+            self.assertTrue(stopped_seen.wait(3))
+            release_stuck.set()
+
+        with patch.object(runtime_module, "ATTEMPT_CANCEL_GRACE_SECONDS", 0.15):
+            try:
+                runtime.run(events())
+            finally:
+                release_stuck.set()
+
+        self.assertEqual([True], heartbeat_alive_at_report)
+        self.assertGreaterEqual(len(beats_during_sibling_cleanup), 1)
+        self.assertTrue(sibling_cancelled.is_set())
+        self.assertEqual([1], [e["payload"]["task_id"] for e in published(bus, "task.attempt_failed")])
+        self.assertEqual(ERROR_EXIT_CODE, runtime.exit_code)
+        stopped, = published(bus, "agent.stopped")
+        self.assertIs(False, stopped["payload"]["requested"])
+
+    def test_operator_stop_racing_abandoned_report_still_marks_stop_unrequested(self):
+        # The report is held on the bus while an operator stop announces the
+        # worker stopped. That announcement must already say why: the cause is
+        # recorded when the attempt is abandoned, not after the report.
+        release = threading.Event()
+        reporting = threading.Event()
+        report_may_fail = threading.Event()
+        stopped_seen = threading.Event()
+
+        class Stuck:
+            def execute(self, assignment):
+                release.wait(10)
+                return Completed("far too late")
+
+        class Bus(FakeBus):
+            def publish(self, topic, payload, **kwargs):
+                if topic == "task.attempt_failed":
+                    reporting.set()
+                    report_may_fail.wait(5)
+                    raise httpx.ConnectError("transient")
+                result = super().publish(topic, payload, **kwargs)
+                if topic == "agent.stopped":
+                    stopped_seen.set()
+                return result
+
+        bus = Bus()
+        runtime = self.runtime(bus, Stuck(), attempt_timeout_seconds=0.05)
+
+        def events():
+            yield assigned_event()
+            self.assertTrue(reporting.wait(3))
+            # Operator asks to stop while the report is still in flight.
+            runtime.stop()
+            self.assertTrue(stopped_seen.wait(3))
+            report_may_fail.set()
+            release.set()
+
+        with (
+            patch.object(runtime_module, "ATTEMPT_CANCEL_GRACE_SECONDS", 0.05),
+            patch.object(runtime_module, "ATTEMPT_REPORT_SECONDS", 2.0),
+        ):
+            try:
+                runtime.run(events())
+            finally:
+                report_may_fail.set()
+                release.set()
+
+        self.assertEqual(ERROR_EXIT_CODE, runtime.exit_code)
+        stopped, = published(bus, "agent.stopped")
+        self.assertIs(False, stopped["payload"]["requested"])
+
+    def test_a_report_that_raises_unexpectedly_still_stops_the_retiring_worker(self):
+        # With sibling work the lease is still being renewed, and only stop()
+        # ends that: an error the publish loop does not handle must not leave
+        # the worker heartbeating with nothing able to stop it.
+        release_stuck = threading.Event()
+        task1_timed_out = threading.Event()
+        sibling_running = threading.Event()
+        sibling_cancelled = threading.Event()
+        stopped_seen = threading.Event()
+        heartbeat_alive_at_error = []
+
+        class Mixed:
+            def execute(self, assignment):
+                if assignment.task_id == 1:
+                    release_stuck.wait(10)
+                    return Completed("far too late")
+                sibling_running.set()
+                sibling_cancelled.wait(5)
+                return RetryableFailure("cancelled", "stopped")
+
+            def cancel(self, assignment_id):
+                if assignment_id == "task:1:attempt:1":
+                    task1_timed_out.set()
+                elif assignment_id == "task:2:attempt:1":
+                    sibling_cancelled.set()
+
+        class Bus(FakeBus):
+            def publish(self, topic, payload, **kwargs):
+                if topic == "task.attempt_failed" and payload["task_id"] == 1:
+                    heartbeat_alive_at_error.append(not runtime._heartbeat_stop.is_set())
+                    raise RuntimeError("not a bus error")
+                result = super().publish(topic, payload, **kwargs)
+                if topic == "agent.stopped":
+                    stopped_seen.set()
+                return result
+
+        bus = Bus()
+        runtime = self.runtime(
+            bus, Mixed(), capacity=2, heartbeat_seconds=0.02, attempt_timeout_seconds=0.15,
+        )
+
+        def events():
+            yield assigned_event(task_id=1, event_id=10)
+            self.assertTrue(task1_timed_out.wait(2))
+            yield assigned_event(task_id=2, event_id=11)
+            self.assertTrue(sibling_running.wait(2))
+            self.assertTrue(stopped_seen.wait(3), "the worker never stopped")
+            release_stuck.set()
+
+        with patch.object(runtime_module, "ATTEMPT_CANCEL_GRACE_SECONDS", 0.05):
+            try:
+                runtime.run(events())
+            finally:
+                release_stuck.set()
+
+        self.assertEqual([True], heartbeat_alive_at_error)
+        self.assertTrue(sibling_cancelled.is_set())
+        self.assertTrue(runtime._heartbeat_stop.is_set())
+        self.assertEqual(ERROR_EXIT_CODE, runtime.exit_code)
+        stopped, = published(bus, "agent.stopped")
+        self.assertIs(False, stopped["payload"]["requested"])
+        self.assertTrue(any("raised RuntimeError" in line for line in self.messages))

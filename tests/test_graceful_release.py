@@ -810,6 +810,61 @@ class AnnouncementTests(RuntimeTestCase):
                 release.set()
         self.assertEqual(1, len(stops(bus)))  # shutdown did not announce a second time
 
+    def test_4xx_lifecycle_rejection_starts_release_immediately_on_a_quiet_stream(self):
+        request = httpx.Request("POST", "http://bus/events")
+        sibling_running = threading.Event()
+        sibling_cancelled = threading.Event()
+        stream_unblock = threading.Event()
+        announced = threading.Event()
+
+        class SiblingExecutor:
+            def execute(self, assignment):
+                sibling_running.set()
+                sibling_cancelled.wait(5)
+                return RetryableFailure("cancelled", "stopped")
+
+            def cancel(self, assignment_id):
+                if assignment_id == "task:1:attempt:1":
+                    sibling_cancelled.set()
+
+        class RejectsSecondStart(FakeBus):
+            def publish(self, topic, payload, **kwargs):
+                if topic == "task.started" and payload.get("task_id") == 2:
+                    raise httpx.HTTPStatusError(
+                        "rejected", request=request,
+                        response=httpx.Response(409, request=request),
+                    )
+                result = super().publish(topic, payload, **kwargs)
+                if topic == "agent.stopped":
+                    announced.set()
+                return result
+
+        bus = RejectsSecondStart()
+        runtime = self.runtime(bus, SiblingExecutor(), capacity=2, heartbeat_seconds=0.02)
+
+        def quiet_stream():
+            yield assigned_event(task_id=1, event_id=10)
+            self.assertTrue(sibling_running.wait(2))
+            yield assigned_event(task_id=2, event_id=11)
+            # Simulate a quiet SSE stream that won't yield again for a while.
+            stream_unblock.wait(5)
+
+        thread = threading.Thread(target=lambda: runtime.run(quiet_stream()), daemon=True)
+        thread.start()
+        try:
+            # Release must cancel sibling work and announce stop without waiting
+            # for the quiet stream to produce another item.
+            self.assertTrue(sibling_cancelled.wait(2), "sibling was not cancelled promptly")
+            self.assertTrue(announced.wait(2), "stop was not announced promptly")
+            self.assertTrue(runtime._heartbeat_stop.is_set())
+        finally:
+            stream_unblock.set()
+            thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(ERROR_EXIT_CODE, runtime.exit_code)
+        announcement, = stops(bus)
+        self.assertIs(False, announcement["payload"]["requested"])
+
 
 @unittest.skipIf(os.name != "posix", "uses POSIX signals")
 class SigtermTests(RuntimeTestCase):

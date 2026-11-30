@@ -78,8 +78,10 @@ Behaviour that changes on upgrade:
   the worker keeps heartbeating. It is for executors with no limit of their
   own; the example workers and the CLI and HTTP adapters already have one. A
   worker whose executor ignores cancellation for 10 seconds retires: it takes
-  no more work, stops renewing its lease, reports the timeout if it can, and
-  stops with exit status 1. The demo worker's executor now honours
+  no more work, reports the timeout if it can, stops renewing its lease (at
+  once, or after cancelling any other tasks it is running), and ends with
+  exit status 1 once the stuck call returns (a supervisor may need to kill
+  the process if it never does). The demo worker's executor now honours
   cancellation, so the demo worker also stops promptly.
 - **The subprocess executor stops the whole process tree.** On POSIX,
   `SubprocessExecutor` and the CLI adapter run the command in its own session

@@ -523,9 +523,12 @@ worker carries on with its next assignment.
   (Python code blocked in a call cannot be interrupted from outside), the
   worker retires: the slot that call still occupies cannot be reused, and a
   worker that kept heartbeating would be handed assignments it could never
-  start. From that moment it accepts no work, stops renewing its lease, and
-  publishes `agent.stopping` so the retry is not sent back to it. It tries for
-  up to 10 seconds to report the timeout, then announces that it has stopped
+  start. From that moment it accepts no work and publishes `agent.stopping`
+  so the retry is not sent back to it. If that attempt was its only work it
+  stops renewing its lease at once; if other tasks are still running it keeps
+  the lease until they have been cancelled, so they are not handed to another
+  worker while they still run here. It tries for up to 10 seconds to report
+  the timeout, then cancels that other work, announces that it has stopped
   and ends with exit status 1. If none of those messages gets through, the
   lease running out frees its tasks as for any lost worker. The process cannot
   exit until the stuck call returns, so a supervisor may need to kill it. Give

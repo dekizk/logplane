@@ -386,6 +386,21 @@ class SubprocessProcessGroupTests(unittest.TestCase):
             self.assertGreater(marker.stat().st_size, size)
             subprocess.run(["pkill", "-f", str(marker)], check=False)
 
+    def test_own_process_group_option_overrides_module_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory, "alive")
+            executor = SubprocessExecutor(
+                [sys.executable, "-c", PARENT, str(marker), json.dumps({})],
+                timeout=10,
+                own_process_group=False,
+            )
+            with patch("logplane.executors.os.killpg") as killpg:
+                result = executor.execute(assignment())
+            self.assertIsInstance(result, Completed)
+            self.assertEqual("own group: False", result.summary)
+            killpg.assert_not_called()
+            subprocess.run(["pkill", "-f", str(marker)], check=False)
+
     def test_the_timeout_also_covers_delivering_the_assignment(self):
         # More input than a pipe holds, and a command that never reads it.
         # The write used to block before the timeout had started.

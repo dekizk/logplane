@@ -642,6 +642,7 @@ class SubprocessExecutor:
         max_protocol_bytes: int = DEFAULT_MAX_PROTOCOL_BYTES,
         protocol_version: int = LEGACY_PROTOCOL_VERSION,
         working_directory: Optional[str | Path] = None,
+        own_process_group: Optional[bool] = None,
     ):
         if (
             not isinstance(command, Sequence)
@@ -652,6 +653,8 @@ class SubprocessExecutor:
             raise ValueError("command must be a non-empty sequence of strings")
         if timeout is not None and timeout <= 0:
             raise ValueError("timeout must be positive")
+        if own_process_group is not None and not isinstance(own_process_group, bool):
+            raise ValueError("own_process_group must be a boolean or None")
         _positive_int(max_protocol_bytes, "max_protocol_bytes")
         validate_protocol_version(protocol_version)
         normalized_directory = None
@@ -664,6 +667,7 @@ class SubprocessExecutor:
         self.max_protocol_bytes = max_protocol_bytes
         self.protocol_version = protocol_version
         self.working_directory = normalized_directory
+        self.own_process_group = own_process_group
         self._lock = threading.Lock()
         self._processes: dict[str, subprocess.Popen] = {}
         self._own_groups: set[int] = set()
@@ -711,7 +715,12 @@ class SubprocessExecutor:
                     "subprocess executor is closed",
                 )
 
-        own_group = os.name == "posix" and _commands_get_own_group
+        use_own_group = (
+            _commands_get_own_group
+            if self.own_process_group is None
+            else self.own_process_group
+        )
+        own_group = os.name == "posix" and use_own_group
         try:
             process = subprocess.Popen(
                 self.command,
@@ -782,20 +791,22 @@ class SubprocessExecutor:
                 process.wait(timeout=self.timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                self._terminate(process)
         except OSError as exc:
             io_error = exc
-            self._terminate(process)
         finally:
             # Also after a normal exit: a child the command left running would
-            # keep working unsupervised and hold the output pipes open.
-            self._terminate(process)
+            # keep working unsupervised and hold the output pipes open. Stop
+            # the process group once and forget the PID before joining pipe
+            # threads so concurrent cancel()/close() cannot signal a reaped PID.
+            try:
+                self._terminate(process)
+            finally:
+                with self._lock:
+                    self._processes.pop(assignment.assignment_id, None)
+                    self._own_groups.discard(process.pid)
             writer.join(timeout=1)
             for reader in readers:
                 reader.join(timeout=1)
-            with self._lock:
-                self._processes.pop(assignment.assignment_id, None)
-                self._own_groups.discard(process.pid)
         if io_error is None and write_errors:
             io_error = write_errors[0]
 
