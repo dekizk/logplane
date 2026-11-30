@@ -180,7 +180,8 @@ is not what you are charged. Use `--no-telemetry` to stop reporting usage.
 ```
 
 The gate trial runs two tasks behind `--gated-tools Bash,Write,Edit` in a
-scratch repository, answers the approval requests itself, and prints PASS or
+scratch repository with isolated Git settings. It answers only the exact
+scripted tool calls in order, denies unexpected requests, and prints PASS or
 FAIL for eight checks: rule decisions, a slow answer, an unanswered call, an
 expired request, and a denied `git push`. The stand-in replaces only the
 model. See the [testing routine](../../docs/testing.md#the-gate-trial).

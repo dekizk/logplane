@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import platform
 import statistics
 import subprocess
@@ -77,8 +78,9 @@ def run_worker(args) -> int:
 
 
 def percentile(values: list[float], fraction: float) -> float:
+    """Nearest-rank percentile of a nonempty sample."""
     ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, int(fraction * len(ordered)))]
+    return ordered[max(0, math.ceil(fraction * len(ordered)) - 1)]
 
 
 def refill_gaps(events: list[dict], leaves: set[int]) -> list[float]:
@@ -98,11 +100,11 @@ def refill_gaps(events: list[dict], leaves: set[int]) -> list[float]:
         if event["topic"] == "task.completed" and unassigned:
             waiting.append(event["ts"])
         elif event["topic"] == "task.assigned":
-            if waiting:
-                gaps.append(max(0.0, event["ts"] - waiting.pop(0)))
+            # Several completions can see the same next assignment. Pairing
+            # them FIFO with distinct assignments measures a different lag.
+            gaps.extend(max(0.0, event["ts"] - ts) for ts in waiting)
+            waiting.clear()
             unassigned.discard(task_id)
-            if not unassigned:
-                waiting.clear()
     return gaps
 
 
@@ -152,30 +154,56 @@ def planning_cost(events: list[dict], pool: int, repeats: int = 20) -> dict:
     return result
 
 
-def verify_fanout(events: list[dict], task_ids: list[int], final_task: int,
-                  leaves: int) -> dict[str, bool]:
-    wanted = set(task_ids)
+def verify_fanout(events: list[dict], root_task: int, leaf_ids: list[int], join_ids: list[int],
+                  final_task: int, join_size: int) -> dict[str, bool]:
+    # Derive the intended graph from submission order, never from the recorded
+    # edges being checked. Counts and sums alone cannot distinguish partitions.
+    parents = {root_task: [], final_task: join_ids}
+    parents.update((leaf, [root_task]) for leaf in leaf_ids)
+    parents.update((join, leaf_ids[i * join_size:(i + 1) * join_size])
+                   for i, join in enumerate(join_ids))
+    leaves = len(leaf_ids)
+    lifecycle = ("task.created", "task.assigned", "task.started", "task.completed")
+    records = {topic: {} for topic in lifecycle}
+    for event in events:
+        topic, task_id = event["topic"], event["payload"].get("task_id")
+        if topic in records and task_id in parents:
+            records[topic].setdefault(task_id, []).append(event)
+    created, assigned, started, completed = (records[t] for t in lifecycle)
 
-    def count(topic):
-        totals: dict[int, int] = {}
-        for event in events:
-            task_id = (event.get("payload") or {}).get("task_id")
-            if event["topic"] == topic and task_id in wanted:
-                totals[task_id] = totals.get(task_id, 0) + 1
-        return totals
+    def once(table):
+        return table.keys() == parents.keys() and all(len(items) == 1 for items in table.values())
 
-    assigned, completed = count("task.assigned"), count("task.completed")
-    final = [e for e in events if e["topic"] == "task.completed"
-             and e["payload"].get("task_id") == final_task]
+    def edges_match():
+        if (len(join_ids) != (leaves + join_size - 1) // join_size
+                or len(parents) != 2 + leaves + len(join_ids)
+                or not all(once(table) for table in (created, assigned, completed))):
+            return False
+        for task, upstream in parents.items():
+            if created[task][0]["payload"].get("depends_on") != upstream:
+                return False
+            refs = [{"task_id": parent, "completion_event_id": completed[parent][0]["id"]}
+                    for parent in upstream]
+            delivery = assigned[task][0]
+            if (delivery["payload"].get("dependency_refs") != refs
+                    or any(ref["completion_event_id"] >= delivery["id"] for ref in refs)):
+                return False
+        return True
+
+    final = completed.get(final_task, [])
     return {
-        "every_task_completed": set(completed) == wanted,
-        "each_task_ran_exactly_once": (set(assigned) == wanted
-                                       and all(n == 1 for n in assigned.values())
-                                       and all(n == 1 for n in completed.values())),
+        "every_task_completed": completed.keys() == parents.keys(),
+        "each_task_ran_exactly_once": (
+            all(once(table) for table in (assigned, started, completed))
+            and all(assigned[t][0]["id"] < started[t][0]["id"] < completed[t][0]["id"]
+                    and assigned[t][0]["payload"]["assignment_id"]
+                    == started[t][0]["payload"]["assignment_id"] == completed[t][0]["payload"]["assignment_id"]
+                    for t in parents)),
+        "recorded_dependencies_match_plan": edges_match(),
         "nothing_expired_failed_or_blocked": not any(
-            e["topic"] in BAD_TOPICS and (e.get("payload") or {}).get("task_id") in wanted
+            e["topic"] in BAD_TOPICS and e["payload"].get("task_id") in parents
             for e in events),
-        "final_result_accounts_for_every_leaf": (
+        "final_count_and_sum_match": (
             len(final) == 1 and final[0]["payload"].get("result")
             == {"count": leaves, "total": leaves * (leaves + 1) // 2}),
     }
@@ -257,9 +285,9 @@ def main(argv=None) -> int:
         join_tasks = [submit("join", leaves[start:start + args.join_size], index)
                       for index, start in enumerate(range(0, args.tasks, args.join_size))]
         final_task = submit("final", join_tasks)
-        task_ids = [root_task, *leaves, *join_tasks, final_task]
         submit_seconds = time.monotonic() - started
-        evidence.update(workflow=submit.workflow, final_task_id=final_task,
+        evidence.update(workflow=submit.workflow, root_task_id=root_task, leaf_task_ids=leaves,
+                        join_task_ids=join_tasks, join_size=args.join_size, final_task_id=final_task,
                         submit_seconds=round(submit_seconds, 2),
                         submitted_per_second=round(total / submit_seconds, 1))
         print(f"Submitted {total} tasks in {submit_seconds:.1f}s "
@@ -299,7 +327,7 @@ def main(argv=None) -> int:
         completions = [e for e in events if e["topic"] == "task.completed"]
         run_seconds = (completions[-1]["ts"] - assignments[0]["ts"]) if completions and assignments else 0.0
         gaps = refill_gaps(events, set(leaves))
-        checks = verify_fanout(events, task_ids, final_task, args.tasks)
+        checks = verify_fanout(events, root_task, leaves, join_tasks, final_task, args.join_size)
         timings = {
             "run_seconds": round(run_seconds, 2),
             "tasks_per_second": round(total / run_seconds, 1) if run_seconds else None,

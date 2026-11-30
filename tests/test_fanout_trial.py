@@ -27,7 +27,7 @@ class FanoutTrialTests(unittest.TestCase):
         cls.process = subprocess.run(
             [sys.executable, str(SCRIPT), "--tasks", str(cls.LEAVES), "--join-size", "8",
              "--workers", "2", "--capacity", "2", "--work-seconds", "0.05",
-             "--output", str(cls.evidence)],
+             "--timeout", "120", "--output", str(cls.evidence)],
             cwd=cls.temp.name, capture_output=True, text=True, timeout=300,
             env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
         )
@@ -44,8 +44,9 @@ class FanoutTrialTests(unittest.TestCase):
 
     def verify(self, events=None):
         return fanout_trial.verify_fanout(
-            self.events if events is None else events, self.task_ids,
-            self.summary["final_task_id"], self.LEAVES)
+            self.events if events is None else events, self.summary["root_task_id"],
+            self.summary["leaf_task_ids"], self.summary["join_task_ids"],
+            self.summary["final_task_id"], self.summary["join_size"])
 
     def test_small_run_passes_and_reports_timings(self):
         output = self.process.stdout[-3000:] + self.process.stderr[-3000:]
@@ -71,6 +72,35 @@ class FanoutTrialTests(unittest.TestCase):
         done = next(e for e in self.events if e["topic"] == "task.completed")
         checks = self.verify([e for e in self.events if e is not done])
         self.assertFalse(checks["every_task_completed"])
+        no_starts = [e for e in self.events if e["topic"] != "task.started"]
+        self.assertFalse(self.verify(no_starts)["each_task_ran_exactly_once"])
+
+    def test_wrong_parents_at_creation_or_delivery_fail_even_with_the_right_total(self):
+        for topic in ("task.created", "task.assigned"):
+            with self.subTest(topic=topic):
+                events = copy.deepcopy(self.events)
+                joins = self.summary["join_task_ids"]
+                leaves = self.summary["leaf_task_ids"]
+                completions = {e["payload"]["task_id"]: e["id"] for e in events
+                               if e["topic"] == "task.completed"}
+                # 8 -> 14 and 9 -> 3: still 24 contributions with the right sum.
+                for join, index, parent in ((joins[0], -1, leaves[13]), (joins[1], 0, leaves[2])):
+                    p = next(e["payload"] for e in events if e["topic"] == topic and e["payload"]["task_id"] == join)
+                    if topic == "task.created":
+                        p["depends_on"][index] = parent
+                    else:
+                        p["dependency_refs"][index] = {"task_id": parent, "completion_event_id": completions[parent]}
+                checks = self.verify(events)
+                self.assertTrue(checks["final_count_and_sum_match"])
+                self.assertFalse(checks["recorded_dependencies_match_plan"])
+
+    def test_final_needs_the_correct_completion_event_for_each_join(self):
+        events = copy.deepcopy(self.events)
+        final = next(e for e in events if e["topic"] == "task.assigned"
+                     and e["payload"]["task_id"] == self.summary["final_task_id"])
+        refs = final["payload"]["dependency_refs"]
+        refs[0]["completion_event_id"] = refs[1]["completion_event_id"]
+        self.assertFalse(self.verify(events)["recorded_dependencies_match_plan"])
 
     def test_an_expiry_or_a_wrong_total_is_caught(self):
         events = copy.deepcopy(self.events)
@@ -81,7 +111,7 @@ class FanoutTrialTests(unittest.TestCase):
         final = next(e for e in events if e["topic"] == "task.completed"
                      and e["payload"]["task_id"] == self.summary["final_task_id"])
         final["payload"]["result"]["count"] -= 1
-        self.assertFalse(self.verify(events)["final_result_accounts_for_every_leaf"])
+        self.assertFalse(self.verify(events)["final_count_and_sum_match"])
 
     def test_refill_gaps_ignore_completions_with_no_leaf_left_to_assign(self):
         def event(topic, task_id, ts):
@@ -96,6 +126,15 @@ class FanoutTrialTests(unittest.TestCase):
             event("task.assigned", 4, 60.0),    # the join, much later
         ]
         self.assertEqual([0.5, 0.25], fanout_trial.refill_gaps(events, {2, 3}))
+
+    def test_completions_before_one_assignment_share_that_next_assignment(self):
+        events = [{"topic": topic, "ts": ts, "payload": {"task_id": task}}
+                  for topic, task, ts in (("task.completed", 1, 10), ("task.completed", 2, 20),
+                                          ("task.assigned", 3, 21), ("task.assigned", 4, 200))]
+        self.assertEqual([11, 1], fanout_trial.refill_gaps(events, {3, 4}))
+
+    def test_refill_p95_uses_nearest_rank(self):
+        self.assertEqual(19, fanout_trial.percentile(list(range(1, 21)), 0.95))
 
     def test_sizes_the_coordinator_would_refuse_are_rejected_first(self):
         done = subprocess.run([sys.executable, str(SCRIPT), "--tasks", "100", "--join-size", "500"],

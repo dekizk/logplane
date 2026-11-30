@@ -3,7 +3,8 @@
 What to run, and when, beyond the test suite CI already runs on every push.
 Everything here is run from a development checkout (see
 [Development](../README.md#development)) on the machine where the agents are
-installed. Checks marked **paid** make real model calls and ask for `--yes`.
+installed. Checks marked **paid** make real model calls. The Claude commands
+require `--yes`; the Hermes smoke runs immediately when invoked.
 
 ## After every merge to `main`
 
@@ -21,9 +22,11 @@ Run these in order and stop at the first failure.
    workers, and exits non-zero if the scenario does not play out.
 
    ```sh
-   for scenario in recovery approval budget audit-triage; do
-     logplane demo "$scenario" --yes --no-keep-running --pace 0.5 || break
-   done
+   (
+     for scenario in recovery approval budget audit-triage; do
+       logplane demo "$scenario" --yes --no-keep-running --pace 0.5 || exit "$?"
+     done
+   )
    ```
 
 3. **The gate trial**, with the stand-in agent. It takes about a minute, makes
@@ -45,6 +48,12 @@ Run these in order and stop at the first failure.
 
    ```sh
    python -m examples.claude_code.live_smoke --yes --auth login
+   ```
+
+   Run the Hermes command separately, only when you intend to spend provider
+   credit or quota. It has no `--yes` flag or confirmation prompt:
+
+   ```sh
    python -m examples.hermes.live_smoke --model MODEL --provider PROVIDER
    ```
 
@@ -77,8 +86,12 @@ every task that did not finish, and why.
 `examples/claude_code/gate_trial.py` sets up a scratch git repository with no
 remote, a bus, a coordinator and one Claude Code worker started with
 `--gated-tools Bash,Write,Edit`. It submits two tasks in one workflow whose
-standing rules allow `git status` and deny `git push`, answers the approval
-requests itself through `logplane approve`, and then checks the event log and
+standing rules allow exactly `git status` and deny `git push`. The trial
+ignores inherited Git settings and disables Git hooks and transports for the
+scratch run. Its operator approves only the planned calls, on the expected
+assignment and in order: a Bash call must be exactly the planned command, and
+a Write exactly the planned path and content. An unexpected request is denied
+and the trial fails, saying what differed. It then checks the event log and
 the repository:
 
 | Check | How it is exercised |
@@ -89,16 +102,17 @@ the repository:
 | An unanswered call is denied | `git add` is never answered; the gate denies it after `--approval-wait` seconds |
 | A denied call never runs | The file it would have staged is still untracked |
 | An expired request cannot be answered | `logplane approve` on that request, after the attempt ended, exits with status 4 and records nothing |
-| Human approvals continue the same attempt | Write, `git add` and `git commit` are approved one by one and the commit lands |
-| A deny rule stops a call without asking | `git push` is denied by the rule; no request for it is ever recorded |
+| Human approvals continue the same attempt | Each exact Write, `git add` and `git commit` has its own human answer before the next call; the commit lands |
+| A deny rule stops a call without asking | `git push` is denied by the rule, not sent to a human; both tasks report blocked on their original attempts after their respective denials |
 
 With `--agent stand-in` (the default) only the model is replaced: a script
 makes the same tool calls through the same hook, worker, gate and bus. With
 `--agent claude` the real Claude Code makes them; add `--auth api-key` to use
 `claude --bare` with `ANTHROPIC_API_KEY`, which also shows whether the hook
 loads in bare mode. A real model may word a command differently from the
-script, so read a failed check against `approval-events.json` in the evidence
-directory before treating it as a regression.
+script; the trial then stops with an `out-of-plan` error that names the call
+it expected and the one it got, which is the model departing from the script
+and not a fault in the gate.
 
 The waits are derived from `--timeout` (15 seconds for the stand-in, 120 for
 Claude Code); `--slow-answer` and `--approval-wait` override them. The exit
@@ -110,12 +124,16 @@ status is 0 on PASS and 1 on FAIL, and the evidence directory holds
 `scripts/fanout_trial.py` submits one workflow of a root task, `--tasks`
 leaves, joins of `--join-size` leaves each, and a final task, all before any
 worker starts, then runs it on `--workers` stand-in workers (no model calls).
-It passes when every task completed exactly once, nothing expired, failed or
-blocked, and the final result accounts for every leaf. It also reports:
+A pass requires one assignment, start and completion per task, no expiry,
+failure or block, and the expected final count and sum. It also checks that
+each task was created with the intended parents and assigned references to
+those parents' actual completions. The submitted IDs and join size are kept
+in `summary.json` so this check can be repeated. The trial also reports:
 
 - how long the run took, and tasks per second;
-- the gap from a completion to the next assignment while leaves were still
-  waiting, which is the coordinator's reaction time;
+- the gap from each completion to the first subsequent assignment while leaves
+  remain unassigned. Several completions can share that same next assignment;
+  `--max-refill-seconds` checks the nearest-rank p95 of these gaps, not time to fill every slot;
 - what one planning pass costs when replayed against this run's own log at its
   busiest moment.
 
