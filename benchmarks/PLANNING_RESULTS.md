@@ -51,8 +51,8 @@ What this does not show:
 - **End-to-end throughput.** In this virtual machine one append to the bus
   took about 125 ms, with or without a coordinator and workers running, so a
   400-task run here was limited by storage, not planning (tasks all started
-  63 s after submission before, 52 s after). Run the large fan-out trial on
-  real hardware before drawing conclusions about throughput.
+  63 s after submission before, 52 s after). The large fan-out trial below is
+  the measurement on real hardware.
 - **Settling is still one emission per pass.** A burst of N new workflows
   takes N passes, each proportional to N, so the whole burst is still
   quadratic.
@@ -60,3 +60,42 @@ What this does not show:
   assignment (`agent_limit_reached`, workflow limits and budgets), so replay
   of a long history with many assignments has not been made linear. The
   indexes are not kept in the projection between passes.
+
+## Live fan-out trial on real hardware, 2026-11-30
+
+`python scripts/fanout_trial.py --tasks 1000` on a MacBook Pro, at `main`
+commit `2cfc5c0` (v0.15.0 plus the trial scripts): one workflow of a root,
+1,000 leaves, 20 joins and a final task, submitted before any worker started,
+then run on 4 stand-in workers with 4 slots each and 0.2 s of simulated work a
+task. A real bus and coordinator; no agents or model calls.
+
+Result: **passed all five checks.** Every task completed on its one attempt,
+nothing expired, failed or blocked, each task was delivered its planned
+parents' completions, and the final count and sum were right.
+
+| Measure | Value |
+|---|---|
+| Submitting 1,022 tasks | 17.7 s (about 58 a second) |
+| Running them | 54.6 s (18.7 tasks a second), 4,141 events |
+| Completion to next assignment | median 19 ms, p95 41 ms, max 91 ms |
+| One planning pass, replayed against the run's log | 1.5 ms with every slot busy, 2.4 ms after the next completion |
+
+What it shows:
+
+- **Planning no longer limits a large workflow.** The coordinator made the
+  next assignment within 41 ms of a completion 95 times in 100, with up to
+  1,000 tasks open. Before the change one pass alone cost 237 ms at 1,000
+  open tasks in the isolated benchmark above.
+- **The limit is now the rate of events.** Sixteen slots at 0.2 s a task could
+  finish 80 tasks a second; the run finished 18.7. Each task needs an
+  assignment, a start and a completion, and the coordinator records one
+  assignment per pass, so the slots were rarely all full. That is far more than
+  real agents need (their tasks take minutes), and where the time per event
+  goes has not been measured.
+
+One caveat on the last row: the pass was sampled the first time all 16 slots
+were busy, which in this run happened near the end, with 5 tasks still open.
+It is therefore the cost of a pass over 1,022 recorded tasks, most of them
+finished, not over a 1,000-task backlog. The planner reads every recorded
+task once per pass either way, and the figure is close to the 2.1 ms measured
+above at 1,000 open tasks, on a different machine.
