@@ -1,6 +1,52 @@
 # Release notes
 
-## Unreleased
+## v0.15.0 — 2026-11-28
+
+Tool-call approvals, and a set of changes that let work survive the things
+that interrupt a long unattended run: usage limits, a coordinator restart, a
+sleeping laptop, a hung agent, and a worker being stopped.
+
+New events and fields are additive: the approval topics, `agent.stopping`,
+`agent.stopped`, and the optional `lease_policy`, `retry_after_seconds` and
+`released` fields. Histories written by earlier releases replay unchanged.
+The executor envelope and protocol version are unchanged; an executor's
+retryable-failure outcome may now carry an optional `retry_after_seconds`,
+which v0.14.1 ignored. There are no database, backup, or configuration format
+changes.
+
+Behaviour that changes on upgrade:
+
+- A bare `logplane submit` now gets the bus's default of two retries, not
+  zero. Pass `--max-retries 0` for the old behaviour.
+- For new tasks, losing a worker counts against its own allowance of three and
+  no longer uses up a retry.
+- Workers exit with a non-zero status when they stop over a failure (75 when
+  the bus could not be reached, 1 otherwise), and treat `SIGTERM` like Ctrl-C.
+- `SubprocessExecutor` and the CLI adapter run the command in its own session
+  and stop its whole process group when an attempt ends.
+- The bus refuses a decision or approval recorded under the name of the
+  worker that asked for it.
+
+- **Planning no longer slows down with the square of the backlog.** One
+  coordinator planning pass, which runs after every event including
+  heartbeats, took about 2 seconds with 3,000 open tasks and every worker
+  busy; it now takes about 7 milliseconds. A burst of submissions, each a
+  workflow of its own, was similarly affected. Scheduling decisions are
+  unchanged. The measurements use four workers; with free slots a pass still
+  checks each eligible task against each worker. See
+  `benchmarks/PLANNING_RESULTS.md`.
+
+- **`logplane submit` no longer forces zero retries.** Without
+  `--max-retries`, `submit` and `supersede` used to record a policy of 0,
+  overriding the bus default of 2 (`LOGPLANE_MAX_RETRIES`). A task submitted
+  from the command line therefore failed on its first retryable failure, such
+  as a usage limit or an attempt timeout, instead of waiting and retrying.
+  They now leave the policy out and the bus records its default. **This
+  changes what a bare `logplane submit` does:** pass `--max-retries 0` for the
+  old behaviour. Tasks already recorded keep the policy they were created
+  with. `--max-retries 0` disables retries after a reported failure only: a
+  lost or stopped worker can still lead to another attempt, so it is not a
+  way to make a task run at most once.
 
 - **A worker stopped on purpose hands its work back at once.** A worker
   stopped with Ctrl-C or `SIGTERM` now publishes `agent.stopping` if it has
@@ -13,9 +59,10 @@
   the lease to run out (20 seconds by default, and for as long as a cancelled
   executor took to finish) and each stop used one of the task's three lost
   workers. The executor and its cancel/close hooks share a single 10-second
-  grace period. An assignment recorded after its worker had already been
-  replaced is handed back without spending an allowance; an unexpected stream
-  error is not a requested stop. `WorkerRuntime.stop()` now returns at once
+  grace period. An assignment recorded after its worker had already begun
+  stopping, stopped or been replaced is handed back without spending an
+  allowance; an unexpected stream error is not a requested stop, and a worker
+  that stops itself over a failure counts as a lost worker for what it held. `WorkerRuntime.stop()` now returns at once
   and does the hand-back in the background, so it no longer waits for
   executors. `task.assignment_expired` gains an optional `released`
   flag, `logplane workers` shows `stopping` and `stopped`, and
@@ -31,8 +78,10 @@
   the worker keeps heartbeating. It is for executors with no limit of their
   own; the example workers and the CLI and HTTP adapters already have one. A
   worker whose executor ignores cancellation for 10 seconds retires: it takes
-  no more work, stops renewing its lease, reports the timeout if it can, and
-  stops with exit status 1. The demo worker's executor now honours
+  no more work, reports the timeout if it can, stops renewing its lease (at
+  once, or after cancelling any other tasks it is running), and ends with
+  exit status 1 once the stuck call returns (a supervisor may need to kill
+  the process if it never does). The demo worker's executor now honours
   cancellation, so the demo worker also stops promptly.
 - **The subprocess executor stops the whole process tree.** On POSIX,
   `SubprocessExecutor` and the CLI adapter run the command in its own session

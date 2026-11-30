@@ -31,6 +31,28 @@ PROJECTION_TOPICS = tuple(sorted(COORDINATION_TOPICS))
 
 
 @dataclass
+class PlanningIndex:
+    """What one planning pass needs to know, gathered in one read of the state.
+
+    Built by PMState.planning_index() and passed to the methods that would
+    otherwise scan every task to answer one question. Not kept between passes.
+    """
+
+    # (assignee, worker instance) -> active assignments, as worker_load counts them
+    load: dict[tuple[Optional[str], Optional[str]], int] = field(default_factory=dict)
+    # correlation id -> active assignments in that workflow
+    active_in_workflow: dict[str, int] = field(default_factory=dict)
+    # correlation id -> earliest task creation time in that workflow
+    first_created_at: dict[Optional[str], float] = field(default_factory=dict)
+    # workflow identity -> the event that created its first task
+    first_created_event_id: dict[str, int] = field(default_factory=dict)
+    # correlation id -> its assignment accounting records, in their recorded order
+    accounting: dict[Optional[str], list["AssignmentAccountingRecord"]] = field(
+        default_factory=dict
+    )
+
+
+@dataclass
 class WorkerRecord:
     name: str
     instance_id: str
@@ -83,6 +105,11 @@ class TaskRecord:
     # because the worker record is replaced when the name registers again,
     # which can happen before the PM has handed this assignment back.
     assignee_stop_requested: Optional[bool] = None
+    # True when the current assignment was recorded for a process that had
+    # already said it was stopping, had stopped, or had been replaced. That
+    # process took no new work from then on, so unless the attempt somehow
+    # started, it could never have run and the task is not to blame for it.
+    assignment_undeliverable: bool = False
     assignment_id: Optional[str] = None
     assignment_event_id: Optional[int] = None
     assignment_policy_event_id: Optional[int] = None
@@ -241,6 +268,39 @@ class PMState:
         control = self.workflow_control(correlation_id)
         return control is not None and control.status != "active"
 
+    def planning_index(self) -> "PlanningIndex":
+        """Totals for one planning pass, from a single read of the tasks.
+
+        Each question the planner asks about a task (is its workflow at its
+        limit, over budget, how loaded is each worker) is otherwise answered
+        by scanning every task again, which made one pass quadratic in the
+        number of open tasks. The index answers the same questions with the
+        same rules; it is valid only until the state next changes.
+        """
+        index = PlanningIndex()
+        for task in self.tasks.values():
+            correlation_id = task.correlation_id
+            if task.status in ACTIVE_TASK_STATUSES:
+                if correlation_id is not None:
+                    index.active_in_workflow[correlation_id] = (
+                        index.active_in_workflow.get(correlation_id, 0) + 1
+                    )
+                if not self.workflow_is_paused(correlation_id):
+                    holder = (task.assignee, task.worker_instance_id)
+                    index.load[holder] = index.load.get(holder, 0) + 1
+            if task.created_at is not None:
+                earliest = index.first_created_at.get(correlation_id)
+                if earliest is None or task.created_at < earliest:
+                    index.first_created_at[correlation_id] = task.created_at
+            identity = self.workflow_identity(task)
+            created_event_id = task.created_event_id or task.task_id
+            first = index.first_created_event_id.get(identity)
+            if first is None or created_event_id < first:
+                index.first_created_event_id[identity] = created_event_id
+        for record in self.assignment_accounting.values():
+            index.accounting.setdefault(record.correlation_id, []).append(record)
+        return index
+
     def active_workers(self, now: float, lease_seconds: float) -> list[WorkerRecord]:
         return [
             worker
@@ -250,7 +310,11 @@ class PMState:
             and now - worker.last_seen <= lease_seconds
         ]
 
-    def worker_load(self, worker: WorkerRecord) -> int:
+    def worker_load(
+        self, worker: WorkerRecord, index: Optional["PlanningIndex"] = None
+    ) -> int:
+        if index is not None:
+            return index.load.get((worker.name, worker.instance_id), 0)
         return sum(
             1
             for task in self.tasks.values()
@@ -282,14 +346,27 @@ class PMState:
             and task.status in ACTIVE_TASK_STATUSES
         ]
 
-    def workflow_limit_reached(self, correlation_id: Optional[str]) -> bool:
+    def workflow_limit_reached(
+        self, correlation_id: Optional[str], index: Optional["PlanningIndex"] = None
+    ) -> bool:
         control = self.workflow_control(correlation_id)
         if control is None or control.policy_event_id is None:
             return False
         limit = control.max_active_assignments
-        return limit is not None and len(self.workflow_active_tasks(correlation_id)) >= limit
+        if limit is None:
+            return False
+        active = (
+            index.active_in_workflow.get(correlation_id, 0)
+            if index is not None and correlation_id is not None
+            else len(self.workflow_active_tasks(correlation_id))
+        )
+        return active >= limit
 
-    def workflow_first_created_at(self, correlation_id: Optional[str]) -> Optional[float]:
+    def workflow_first_created_at(
+        self, correlation_id: Optional[str], index: Optional["PlanningIndex"] = None
+    ) -> Optional[float]:
+        if index is not None:
+            return index.first_created_at.get(correlation_id)
         values = [
             task.created_at
             for task in self.tasks.values()
@@ -298,16 +375,20 @@ class PMState:
         return min(values) if values else None
 
     def workflow_accounting(
-        self, correlation_id: Optional[str]
+        self, correlation_id: Optional[str], index: Optional["PlanningIndex"] = None
     ) -> list[AssignmentAccountingRecord]:
+        if index is not None:
+            return index.accounting.get(correlation_id, [])
         return [
             record
             for record in self.assignment_accounting.values()
             if record.correlation_id == correlation_id
         ]
 
-    def workflow_budget_usage(self, correlation_id: Optional[str]) -> dict[str, int | float]:
-        records = self.workflow_accounting(correlation_id)
+    def workflow_budget_usage(
+        self, correlation_id: Optional[str], index: Optional["PlanningIndex"] = None
+    ) -> dict[str, int | float]:
+        records = self.workflow_accounting(correlation_id, index)
         return {
             "tokens": sum(record.charged_tokens() for record in records),
             "cost_usd": sum(record.charged_cost_usd() for record in records),
@@ -337,11 +418,12 @@ class PMState:
         self,
         correlation_id: Optional[str],
         now: float,
+        index: Optional["PlanningIndex"] = None,
     ) -> Optional[dict[str, object]]:
         control = self.workflow_control(correlation_id)
         if control is None or control.policy_event_id is None:
             return None
-        usage = self.workflow_budget_usage(correlation_id)
+        usage = self.workflow_budget_usage(correlation_id, index)
         checks = (
             ("attempts", control.max_attempts, 1),
             (
@@ -364,7 +446,7 @@ class PMState:
                     "maximum": maximum,
                     "policy_event_id": control.policy_event_id,
                 }
-        started_at = self.workflow_first_created_at(correlation_id)
+        started_at = self.workflow_first_created_at(correlation_id, index)
         if (
             control.max_wall_clock_seconds is not None
             and started_at is not None
@@ -384,10 +466,11 @@ class PMState:
         task: TaskRecord,
         now: float,
         lease_seconds: float,
+        index: Optional["PlanningIndex"] = None,
     ) -> Optional[WorkerRecord]:
         candidates = []
         for worker in self.active_workers(now, lease_seconds):
-            load = self.worker_load(worker)
+            load = self.worker_load(worker, index)
             if load >= self.agent_limit(worker):
                 continue
             if not task.required_capabilities.issubset(worker.capabilities):
@@ -413,8 +496,17 @@ class PMState:
             else "legacy-uncorrelated"
         )
 
-    def workflow_schedule_key(self, task: TaskRecord) -> tuple[int, str]:
+    def workflow_schedule_key(
+        self, task: TaskRecord, index: Optional["PlanningIndex"] = None
+    ) -> tuple[int, str]:
         identity = self.workflow_identity(task)
+        if index is not None:
+            return (
+                index.first_created_event_id.get(
+                    identity, task.created_event_id or task.task_id
+                ),
+                identity,
+            )
         first_created_event_id = min(
             (
                 item.created_event_id or item.task_id
@@ -430,8 +522,20 @@ class PMState:
         now: float,
         lease_seconds: float,
         skip_task_ids: frozenset[int] = frozenset(),
+        index: Optional["PlanningIndex"] = None,
     ) -> list[tuple[TaskRecord, WorkerRecord]]:
+        if index is None:
+            index = self.planning_index()
         candidates: list[tuple[TaskRecord, WorkerRecord]] = []
+        # The usual state of a busy deployment: every worker is at its limit,
+        # so no task can be placed however long the backlog is.
+        if not any(
+            self.worker_load(worker, index) < self.agent_limit(worker)
+            for worker in self.active_workers(now, lease_seconds)
+        ):
+            return candidates
+        # A workflow's limit and budget are the same for every task in it.
+        workflow_blocked: dict[Optional[str], bool] = {}
         for task in self.tasks.values():
             if (
                 task.status != "open"
@@ -439,8 +543,17 @@ class PMState:
                 or task.assignment_id is not None
                 or task.ownership_owner != "agent-bus"
                 or self.workflow_is_paused(task.correlation_id)
-                or self.workflow_limit_reached(task.correlation_id)
-                or self.workflow_budget_block(task.correlation_id, now) is not None
+            ):
+                continue
+            blocked = workflow_blocked.get(task.correlation_id)
+            if blocked is None:
+                blocked = workflow_blocked[task.correlation_id] = (
+                    self.workflow_limit_reached(task.correlation_id, index)
+                    or self.workflow_budget_block(task.correlation_id, now, index)
+                    is not None
+                )
+            if (
+                blocked
                 or (task.deadline_at is not None and now >= task.deadline_at)
                 or (task.not_before is not None and now < task.not_before)
                 or (task.retry_not_before is not None and now < task.retry_not_before)
@@ -455,7 +568,7 @@ class PMState:
                 )
             ):
                 continue
-            worker = self.choose_worker(task, now, lease_seconds)
+            worker = self.choose_worker(task, now, lease_seconds, index)
             if worker is not None:
                 candidates.append((task, worker))
         return candidates
@@ -467,16 +580,19 @@ class PMState:
         skip_task_ids: frozenset[int] = frozenset(),
     ) -> Optional[tuple[TaskRecord, WorkerRecord]]:
         """Choose a workflow fairly, then use priority within that workflow."""
-        candidates = self.ready_assignment_candidates(now, lease_seconds, skip_task_ids)
+        index = self.planning_index()
+        candidates = self.ready_assignment_candidates(
+            now, lease_seconds, skip_task_ids, index
+        )
         if not candidates:
             return None
         by_workflow: dict[
             tuple[int, str], list[tuple[TaskRecord, WorkerRecord]]
         ] = {}
         for task, worker in candidates:
-            by_workflow.setdefault(self.workflow_schedule_key(task), []).append(
-                (task, worker)
-            )
+            by_workflow.setdefault(
+                self.workflow_schedule_key(task, index), []
+            ).append((task, worker))
         workflow_keys = sorted(by_workflow)
         selected_workflow_key = workflow_keys[0]
         if self.last_scheduled_workflow_key is not None:
@@ -561,6 +677,7 @@ def _clear_active_assignment(task: TaskRecord) -> None:
     task.assignee = None
     task.worker_instance_id = None
     task.assignee_stop_requested = None
+    task.assignment_undeliverable = False
     task.assignment_id = None
     task.assignment_event_id = None
 
@@ -1525,6 +1642,11 @@ def _apply_task_assigned(
         and worker.instance_id == worker_instance_id
         and worker.stopped_event_id is not None
         else None
+    )
+    task.assignment_undeliverable = worker is not None and (
+        worker.instance_id != worker_instance_id
+        or worker.stopping_event_id is not None
+        or worker.stopped_event_id is not None
     )
     task.assignment_id = assignment_id
     task.assignment_event_id = event_id

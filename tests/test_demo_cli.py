@@ -156,6 +156,34 @@ class SubmitDependsOnTests(unittest.TestCase):
         payload, _, _ = self.submit([])
         self.assertNotIn("depends_on", payload)
 
+    def test_retries_are_left_to_the_bus_unless_asked_for(self):
+        # Sending 0 by default overrode the bus's own default, so a task
+        # submitted from the command line failed on its first retryable
+        # failure while every other publisher's task was retried.
+        payload, _, _ = self.submit([])
+        self.assertNotIn("retry_policy", payload)
+        for value in (0, 3):
+            with self.subTest(value=value):
+                payload, _, _ = self.submit(["--max-retries", str(value)])
+                self.assertEqual({"max_retries": value}, payload["retry_policy"])
+        parser = logplane_cli.build_parser()
+        with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["submit", "x", "--max-retries", "-1"])
+
+    def test_a_replacement_task_follows_the_same_rule(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = str(initialize_local_config(directory))
+            for extra, expected in (([], None), (["--max-retries", "0"], {"max_retries": 0})):
+                with self.subTest(extra=extra), patch("logplane.client.BusClient") as client_class:
+                    client_class.return_value.supersede_task.return_value = {
+                        "id": 9, "correlation_id": "flow-1",
+                        "payload": {"task_id": 4, "supersedes_task_id": 3}}
+                    code, _, stderr = run(["supersede", "3", "Try again", "--reason", "new plan",
+                                           "--config", config, *extra])
+                    self.assertEqual(0, code, stderr)
+                    replacement = client_class.return_value.supersede_task.call_args.args[1]
+                    self.assertEqual(expected, replacement.get("retry_policy"))
+
     def test_depends_on_requires_positive_task_ids(self):
         parser = logplane_cli.build_parser()
         with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):

@@ -307,13 +307,74 @@ class HandBackTests(unittest.TestCase):
         task = replay_events(record(legacy, plan(legacy))).tasks[1]
         self.assertEqual((1, 0), (task.retryable_failures, task.lease_expiries))
 
-    def test_an_attempt_that_never_started_is_never_charged(self):
-        # It cannot be why the worker stopped, whatever the reason was.
+    def test_a_worker_that_stops_itself_before_starting_its_task_is_still_charged(self):
+        # It held the assignment when it stopped, so the assignment may be why.
         events = self.running(begun=False) + [stopped(5, requested=False)]
         planned = plan(events)
-        self.assertIs(True, planned["payload"]["released"])
+        self.assertNotIn("released", planned["payload"])
         task = replay_events(record(events, planned)).tasks[1]
-        self.assertEqual((0, 0), (task.retryable_failures, task.lease_expiries))
+        self.assertEqual((0, 1), (task.retryable_failures, task.lease_expiries))
+
+    def test_a_task_that_stops_every_worker_before_starting_does_not_circulate_for_ever(self):
+        # Each worker stops itself taking this task on, and is restarted.
+        # Handing it back free every time would never let the task end.
+        for allowance in (0, 3):
+            with self.subTest(allowance=allowance):
+                events = [registered(), with_lease_policy(created(2), allowance)]
+                workers_stopped = 0
+                for attempt in range(1, 12):
+                    planned = plan(events)
+                    if planned["topic"] != "task.assigned":
+                        break
+                    events = record(events, planned)
+                    events.append(stopped(events[-1]["id"] + 1, instance=f"alice-{attempt}",
+                                          requested=False))
+                    workers_stopped += 1
+                    events = record(events, plan(events))
+                    events.append(registered(events[-1]["id"] + 1,
+                                             instance=f"alice-{attempt + 1}"))
+                self.assertEqual("task.failed", planned["topic"])
+                self.assertEqual("lease_expiry_limit_exhausted", planned["payload"]["reason_code"])
+                self.assertEqual(allowance + 1, workers_stopped)
+
+    def test_an_assignment_recorded_after_the_worker_began_stopping_is_never_charged(self):
+        # The coordinator chose alice before reading that she was stopping.
+        # She takes nothing new from then on, so the task never ran, however
+        # her stop then ends: announced, cut short by a restart, or not at all.
+        def events(*after):
+            return [registered(), registered(2, name="bob", instance="bob-1"),
+                    with_lease_policy(created(3), 0), stopping(4), assigned(5, 1), *after]
+
+        cases = (
+            ("she says she stopped over a failure", events(stopped(6, requested=False)), NOW,
+             "worker stopped"),
+            ("she is restarted before saying so", events(registered(6, instance="alice-2")), NOW,
+             "worker process was replaced"),
+            ("she is killed and her lease runs out", events(heartbeat(6, name="bob", instance="bob-1",
+                                                                      ts=NOW + 59)), NOW + 60,
+             "worker lease expired"),
+        )
+        for label, history, now, reason in cases:
+            with self.subTest(label):
+                state = replay_events(history)
+                self.assertTrue(state.tasks[1].assignment_undeliverable)
+                planned = plan_next_emission(state, now=now, lease_seconds=LEASE)
+                self.assertEqual(("task.assignment_expired", reason, True),
+                                 (planned["topic"], planned["payload"]["reason"],
+                                  planned["payload"].get("released")))
+                history = record(history, planned)
+                task = replay_events(history).tasks[1]
+                self.assertEqual(("open", 0, 0, False), (
+                    task.status, task.retryable_failures, task.lease_expiries,
+                    task.assignment_undeliverable))
+                again = plan_next_emission(replay_events(history), now=now, lease_seconds=LEASE)
+                self.assertEqual(("task.assigned", 2), (again["topic"], again["payload"]["attempt"]))
+
+    def test_an_undeliverable_assignment_that_started_anyway_is_charged(self):
+        events = [registered(), with_lease_policy(created(2)), stopping(3), assigned(4, 1),
+                  started(5, 1), stopped(6, requested=False)]
+        planned = plan(events)
+        self.assertNotIn("released", planned["payload"])
 
     def test_an_expiry_without_the_flag_is_charged_as_before(self):
         events = self.running() + [event(6, "task.assignment_expired", "pm", {
@@ -517,6 +578,32 @@ class AnnouncementTests(RuntimeTestCase):
         self.assertEqual([], executed)
         self.assertIs(True, stops(bus)[0]["payload"]["requested"])
         self.assertEqual(0, runtime.exit_code)
+
+    def test_a_pending_stop_does_not_wait_for_the_event_source(self):
+        # An event source with nothing to deliver yet must not hold up a stop
+        # that was requested before run() was called.
+        gate = threading.Event()
+        read = []
+
+        def quiet():
+            read.append("asked for an event")
+            gate.wait(10)
+            return
+            yield  # pragma: no cover
+
+        bus = FakeBus()
+        runtime = self.runtime(bus)
+        runtime.stop()
+        thread = threading.Thread(target=lambda: runtime.run(quiet()), daemon=True)
+        thread.start()
+        thread.join(3)
+        try:
+            self.assertFalse(thread.is_alive(), "run() waited on the event source")
+            self.assertEqual([], read)
+            self.assertEqual(["agent.registered", "agent.stopped"], topics(bus))
+        finally:
+            gate.set()
+            thread.join(3)
 
     def test_running_out_of_a_finite_event_list_is_not_a_stop(self):
         bus = FakeBus()
@@ -722,6 +809,61 @@ class AnnouncementTests(RuntimeTestCase):
             finally:
                 release.set()
         self.assertEqual(1, len(stops(bus)))  # shutdown did not announce a second time
+
+    def test_4xx_lifecycle_rejection_starts_release_immediately_on_a_quiet_stream(self):
+        request = httpx.Request("POST", "http://bus/events")
+        sibling_running = threading.Event()
+        sibling_cancelled = threading.Event()
+        stream_unblock = threading.Event()
+        announced = threading.Event()
+
+        class SiblingExecutor:
+            def execute(self, assignment):
+                sibling_running.set()
+                sibling_cancelled.wait(5)
+                return RetryableFailure("cancelled", "stopped")
+
+            def cancel(self, assignment_id):
+                if assignment_id == "task:1:attempt:1":
+                    sibling_cancelled.set()
+
+        class RejectsSecondStart(FakeBus):
+            def publish(self, topic, payload, **kwargs):
+                if topic == "task.started" and payload.get("task_id") == 2:
+                    raise httpx.HTTPStatusError(
+                        "rejected", request=request,
+                        response=httpx.Response(409, request=request),
+                    )
+                result = super().publish(topic, payload, **kwargs)
+                if topic == "agent.stopped":
+                    announced.set()
+                return result
+
+        bus = RejectsSecondStart()
+        runtime = self.runtime(bus, SiblingExecutor(), capacity=2, heartbeat_seconds=0.02)
+
+        def quiet_stream():
+            yield assigned_event(task_id=1, event_id=10)
+            self.assertTrue(sibling_running.wait(2))
+            yield assigned_event(task_id=2, event_id=11)
+            # Simulate a quiet SSE stream that won't yield again for a while.
+            stream_unblock.wait(5)
+
+        thread = threading.Thread(target=lambda: runtime.run(quiet_stream()), daemon=True)
+        thread.start()
+        try:
+            # Release must cancel sibling work and announce stop without waiting
+            # for the quiet stream to produce another item.
+            self.assertTrue(sibling_cancelled.wait(2), "sibling was not cancelled promptly")
+            self.assertTrue(announced.wait(2), "stop was not announced promptly")
+            self.assertTrue(runtime._heartbeat_stop.is_set())
+        finally:
+            stream_unblock.set()
+            thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(ERROR_EXIT_CODE, runtime.exit_code)
+        announcement, = stops(bus)
+        self.assertIs(False, announcement["payload"]["requested"])
 
 
 @unittest.skipIf(os.name != "posix", "uses POSIX signals")

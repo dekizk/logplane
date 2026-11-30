@@ -209,7 +209,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--depends-on", action="append", default=[], type=_positive_int, metavar="TASK_ID",
         help="upstream task that must complete first; repeat for several",
     )
-    submit.add_argument("--max-retries", type=_nonnegative_int, default=0)
+    submit.add_argument(
+        "--max-retries", type=_nonnegative_int, default=None,
+        help="automatic retries after a reported execution failure (default: the bus's own default, LOGPLANE_MAX_RETRIES, normally 2); 0 disables them. A lost or stopped worker is handled separately and can still lead to another attempt",
+    )
     submit.add_argument(
         "--priority",
         choices=TASK_PRIORITY_CLASSES,
@@ -248,7 +251,10 @@ def build_parser() -> argparse.ArgumentParser:
     supersede.add_argument("--config", default="logplane.local.json")
     supersede.add_argument("--context", default="{}")
     supersede.add_argument("--capability", action="append", default=[])
-    supersede.add_argument("--max-retries", type=_nonnegative_int, default=0)
+    supersede.add_argument(
+        "--max-retries", type=_nonnegative_int, default=None,
+        help="automatic retries after a reported execution failure (default: the bus's own default, LOGPLANE_MAX_RETRIES, normally 2); 0 disables them. A lost or stopped worker is handled separately and can still lead to another attempt",
+    )
     supersede.add_argument(
         "--priority", choices=TASK_PRIORITY_CLASSES, default=DEFAULT_TASK_PRIORITY
     )
@@ -761,9 +767,12 @@ def _run_local_command(
             "goal": args.title,
             "context": context,
             "required_capabilities": args.capability,
-            "retry_policy": {"max_retries": args.max_retries},
             "priority": args.priority,
         }
+        if args.max_retries is not None:
+            # Left out, the bus records its own default on the task, the same
+            # as for any other publisher.
+            payload["retry_policy"] = {"max_retries": args.max_retries}
         if args.not_before is not None:
             payload["not_before"] = args.not_before
         if args.depends_on:
@@ -820,9 +829,10 @@ def _run_local_command(
             "goal": args.title,
             "context": context,
             "required_capabilities": args.capability,
-            "retry_policy": {"max_retries": args.max_retries},
             "priority": args.priority,
         }
+        if args.max_retries is not None:
+            replacement["retry_policy"] = {"max_retries": args.max_retries}
         if args.not_before is not None:
             replacement["not_before"] = args.not_before
         event = BusClient(local.bus_url, actor="human").supersede_task(

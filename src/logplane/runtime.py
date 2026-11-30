@@ -394,14 +394,17 @@ class WorkerRuntime:
                     stop_event=self.stop_event,
                     **options,
                 )
-            for event in stream:
-                if self.stop_event.is_set():
-                    break
-                self.process_event(event)
-                if self.stop_event.is_set():
-                    # Do not request another blocking SSE item after an
-                    # admission/dependency error has already stopped us.
-                    break
+            # A stop requested before run() must not wait for the event
+            # source to produce something first; it may have nothing to say.
+            if not self.stop_event.is_set():
+                for event in stream:
+                    if self.stop_event.is_set():
+                        break
+                    self.process_event(event)
+                    if self.stop_event.is_set():
+                        # Do not request another blocking SSE item after an
+                        # admission/dependency error has already stopped us.
+                        break
             completed_normally = not self.stop_event.is_set()
         except Exception as exc:
             # An unhandled stream/dispatch error is not an operator stop.
@@ -1110,10 +1113,12 @@ class WorkerRuntime:
 
         Its thread is still inside execute(), so the slot cannot be reused. A
         worker that kept heartbeating would be handed assignments it could
-        never start. So it takes no more work and renews its lease no further
-        from this moment, tries for a bounded time to report the timeout, and
-        stops whether or not that got through: the lease running out frees
-        its tasks if nothing else does.
+        never start. So it takes no more work from this moment, tries for a
+        bounded time to report the timeout, and stops whether or not that got
+        through: the lease running out frees its tasks if nothing else does.
+        The lease is renewed no further when this attempt was the only work;
+        with other assignments still running it is kept until stop() has
+        cancelled them, so they are not reassigned while they run here.
         """
         assignment_id = assignment.assignment_id
         with self._lock:
@@ -1127,7 +1132,15 @@ class WorkerRuntime:
             self._assignment_phases[assignment_id] = _PHASE_PUBLISHING_OUTCOME
             self._abandoned.add(assignment_id)
             self._accepting = False
-        self._heartbeat_stop.set()
+            # Record the failure cause before any concurrent stop() can
+            # announce agent.stopped, so requested stays False.
+            self._stopping_on_failure()
+            has_other_work = any(aid != assignment_id for aid in self._owned)
+        # Keep the lease alive while sibling assignments are still running so
+        # they are not reassigned before stop() cancels them; if this was the
+        # only work, stop renewing immediately.
+        if not has_other_work:
+            self._heartbeat_stop.set()
         # First, so the retry of this very task is not sent back here.
         self._announce_stopping()
         self.log(
@@ -1136,22 +1149,32 @@ class WorkerRuntime:
             "reporting the timeout and stopping this worker, because the slot "
             "it occupies cannot be reclaimed"
         )
-        reported = self._publish_attempt_failed(
-            assignment,
-            lifecycle,
-            self._attempt_timeout_outcome(),
-            give_up_at=time.monotonic() + ATTEMPT_REPORT_SECONDS,
-        )
-        if reported is None:
-            self.log(
-                f"[{self.name}] could not report the timeout for {assignment_id}; "
-                "the coordinator will recover it when this worker's lease expires"
+        reported = None
+        try:
+            reported = self._publish_attempt_failed(
+                assignment,
+                lifecycle,
+                self._attempt_timeout_outcome(),
+                give_up_at=time.monotonic() + ATTEMPT_REPORT_SECONDS,
             )
-        self._forget_assignment(assignment_id)
-        with self._lock:
-            self._abandoned.discard(assignment_id)
-        self._stopping_on_failure()
-        self.stop()
+        except Exception as exc:
+            # Not a bus error the publish loop retries. Nothing may keep this
+            # worker from stopping: with sibling work its lease is still being
+            # renewed, and only stop() ends that.
+            self.log(
+                f"[{self.name}] reporting the timeout for {assignment_id} "
+                f"raised {exc.__class__.__name__}: {exc}"
+            )
+        finally:
+            if reported is None:
+                self.log(
+                    f"[{self.name}] could not report the timeout for {assignment_id}; "
+                    "the coordinator will recover it when this worker's lease expires"
+                )
+            self._forget_assignment(assignment_id)
+            with self._lock:
+                self._abandoned.discard(assignment_id)
+            self.stop()
 
     def _publish_while_owned(
         self,
@@ -1185,7 +1208,7 @@ class WorkerRuntime:
                         f"HTTP {exc.response.status_code}; stopping this instance"
                     )
                     self._stopping_on_failure(exc)
-                    self.stop_event.set()
+                    self.stop()
                     return None
                 self._write_failed()
                 if give_up_at is not None and time.monotonic() >= give_up_at:

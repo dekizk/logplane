@@ -25,6 +25,7 @@ from logplane.projection import (
     PMState,
     PROJECTION_TOPICS,
     TASK_TERMINAL_STATUSES,
+    TaskRecord,
     apply_event,
     dependency_terminal_event_id,
     lease_allowance_exhausted,
@@ -455,35 +456,38 @@ def plan_next_emission(
         if task.status not in ACTIVE_TASK_STATUSES or task.assignment_id is None:
             continue
         worker = state.workers.get(task.assignee or "")
-        released = False
+        # An assignment can be recorded after the process it names has said
+        # it is stopping, has stopped, or has been replaced: the coordinator
+        # chose it before reading that. Such a process takes no new work, so
+        # an attempt like that which never started could never have run, and
+        # is handed back without charge however it then ends. This is decided
+        # here, on the expiry, and not by refusing the assignment in the
+        # reducer: earlier releases recorded such assignments as owned and
+        # charged for them, and that history has to replay as it was written.
+        # An attempt that was deliverable and never started is different: the
+        # worker may have died taking it on, so it is charged like any other.
+        undeliverable = task.assignment_undeliverable and task.status == "assigned"
         if task.assignee_stop_requested is not None:
             # The process holding it said it had stopped, so there is nothing
             # to wait for and no outage to allow for: hold_lease_expiry does
             # not apply. Checked first, and from the task: by now the name may
             # have registered again, which is not the worker being lost.
             reason = "worker stopped"
-            # Not charged to the task when the worker was asked to stop, or
-            # when the attempt never started and so cannot be why it stopped.
-            released = task.assignee_stop_requested or task.status == "assigned"
+            # Not charged when the worker was asked to stop. A worker that
+            # stopped itself over a failure is a lost worker for everything
+            # it could have been working on.
+            released = task.assignee_stop_requested or undeliverable
         elif worker is None:
             reason = "worker is no longer registered"
+            released = undeliverable
         elif worker.instance_id != task.worker_instance_id:
             reason = "worker process was replaced"
-            # A registration can land between planning an assignment and
-            # recording it. The process it names was already gone by then,
-            # so it never ran and nothing was lost. This is decided here, on
-            # the expiry, and not by refusing the assignment in the reducer:
-            # earlier releases recorded such assignments as owned and charged
-            # for them, and that history has to replay as it was written.
-            released = (
-                task.status == "assigned"
-                and task.assignment_event_id is not None
-                and worker.registered_event_id < task.assignment_event_id
-            )
+            released = undeliverable
         elif now - worker.last_seen > lease_seconds:
             if hold_lease_expiry:
                 continue
             reason = "worker lease expired"
+            released = undeliverable
         else:
             continue
         return {
@@ -604,10 +608,20 @@ def plan_next_emission(
 
     if default_workflow_max_active_assignments is not _UNSET_POLICY_DEFAULT:
         workflows_needing_policy = set()
+        # Each workflow's first task, found in the same read of the tasks. A
+        # burst of submissions is one new workflow per task, so looking each
+        # one's first task up separately made this pass quadratic.
+        first_task: dict[str, TaskRecord] = {}
         for task in state.tasks.values():
+            if task.correlation_id is None:
+                continue
+            earliest = first_task.get(task.correlation_id)
+            if earliest is None or (task.created_event_id or task.task_id) < (
+                earliest.created_event_id or earliest.task_id
+            ):
+                first_task[task.correlation_id] = task
             if (
-                task.correlation_id is None
-                or task.ownership_owner != "agent-bus"
+                task.ownership_owner != "agent-bus"
                 or task.status in TASK_TERMINAL_STATUSES
             ):
                 continue
@@ -616,14 +630,7 @@ def plan_next_emission(
                 continue
             workflows_needing_policy.add(task.correlation_id)
         policy_candidates = {
-            correlation_id: min(
-                (
-                    task
-                    for task in state.tasks.values()
-                    if task.correlation_id == correlation_id
-                ),
-                key=lambda task: task.created_event_id or task.task_id,
-            )
+            correlation_id: first_task[correlation_id]
             for correlation_id in workflows_needing_policy
         }
         if policy_candidates:

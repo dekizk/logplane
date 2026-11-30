@@ -231,9 +231,9 @@ logplane submit "Write docs" --depends-on 1                         # task 3
 logplane submit "Ship it" --depends-on 2 --depends-on 3             # task 4
 ```
 
-A retryable failure consumes one retry, and `submit` defaults to no retries.
-If you plan to use `--fail`, submit with `--max-retries 2` (or higher) so the
-next attempt is allowed; otherwise the task correctly ends `failed`. Losing a
+A retryable failure consumes one retry. A task gets two retries unless you say
+otherwise, so a task that `--fail` fails once is simply tried again; submit
+with `--max-retries 0` to see it end `failed` on the first failure. Losing a
 worker mid-task is counted separately: a task survives three lost workers by
 default before it fails.
 
@@ -371,7 +371,7 @@ the full pre-release procedure.
 logplane was called agent-bus before v0.13.0; if you used it under that name,
 follow the [migration steps](https://github.com/dekizk/logplane/blob/main/RELEASE_NOTES.md#migrating-from-agent-bus).
 
-Current release: **v0.14.1**, `logplane up` and a coordinator check in `doctor`, hardened. See the
+Current release: **v0.15.0**, tool-call approvals and recovery from outages, limits and stopped workers. See the
 [release notes](https://github.com/dekizk/logplane/blob/main/RELEASE_NOTES.md) and the [roadmap](https://github.com/dekizk/logplane/blob/main/ROADMAP.md) for the path to
 v1.0. Licensed under the [MIT License](https://github.com/dekizk/logplane/blob/main/LICENSE). Copyright (c) 2026 deki. See
 [credits and acknowledgements](https://github.com/dekizk/logplane/blob/main/CONTRIBUTORS.md).

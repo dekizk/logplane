@@ -85,12 +85,13 @@ earlier releases still replays:
   new assignments, while its lease on what it holds continues with its
   heartbeats. `agent.stopped` follows, with an optional boolean `requested`
   (false when omitted): the PM then expires that instance's attempts without
-  waiting for the lease, with `released: true` when the stop was requested or
-  the attempt had not started. That holds even if the name has registered
-  again in the meantime. A released expiry is not charged to the task's lease
-  policy or retry budget. The PM also sets `released: true` when it expires
-  an assignment that was recorded after its worker had already been replaced
-  and that never started: the process it names was gone before it existed.
+  waiting for the lease, with `released: true` when the stop was requested.
+  That holds even if the name has registered again in the meantime. A
+  released expiry is not charged to the task's lease policy or retry budget.
+  The PM also sets `released: true`, whatever the reason for the expiry, on
+  an assignment that was recorded after the process it names had already
+  said it was stopping, had stopped, or had been replaced, and that never
+  started: that process took no new work, so the attempt could not have run.
   The assignment itself is still accepted by the reducer, as in earlier
   releases, so histories written by them replay as they were written. A PM
   that predates the stop events ignores them and falls back to the lease.

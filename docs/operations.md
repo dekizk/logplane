@@ -35,8 +35,8 @@ an `assignment_id`; the worker includes that assignment and its process
 `instance_id` in every subsequent lifecycle event. The server also generates a
 `correlation_id` for the root task and propagates it through the resulting
 event chain. New tasks store their retry policy in the event itself.
-`logplane submit` defaults to no automatic retries unless `--max-retries` is
-supplied; direct event publishers retain the server default. New tasks also
+`logplane submit` leaves the policy to the server default (two retries)
+unless `--max-retries` is supplied, as direct event publishers do. New tasks also
 materialize immutable `normal` priority unless the publisher selects another
 class. Before assigning the first task in a new workflow, the PM records the
 configured workflow-concurrency default as `workflow.policy_set`; the generated
@@ -261,6 +261,10 @@ Raw publishers set `payload.retry_policy`, for example `{"max_retries": 2}`.
 allows only the initial attempt. The server materializes
 `LOGPLANE_MAX_RETRIES` (default `2`) when the caller omits the policy, so a
 later process configuration change cannot alter replayed task behavior.
+`logplane submit` and `logplane supersede` omit it unless `--max-retries` is
+given, so they get that default too; `LOGPLANE_MAX_RETRIES` is read by the bus,
+so set it where `logplane up` runs. Until v0.14.1 these two commands sent `0`
+when the flag was absent.
 Historical tasks that predate this field remain unlimited rather than being
 silently assigned a new policy.
 
@@ -314,11 +318,18 @@ stopped or been given up on.
 
 A worker that stops itself over a failure, including an unexpected
 event-stream error, announces the stop as `requested: false` if the bus is
-reachable. Its work is also handed back at once,
-but an attempt it had already started counts as a lost worker; one it had not
-started never does. If the announcements cannot be delivered, or the worker
-is killed outright (`SIGKILL`, a crash, a power cut), nothing is announced
-and the lease rules above apply as before.
+reachable. Its work is also handed back at once, but counts as a lost worker,
+whether or not the attempt had started: a task that makes every worker stop
+itself must still run out of allowance and end.
+
+One kind of attempt is never counted, however its worker went away. The
+coordinator may record an assignment just after the worker it chose has said
+it is stopping, has stopped, or has been restarted. That process takes no new
+work, so the attempt could not have run, and it is handed back free of charge.
+
+If the announcements cannot be delivered, or the worker is killed outright
+(`SIGKILL`, a crash, a power cut), nothing is announced and the lease rules
+above apply as before.
 
 The coordinator also avoids expiring leases it cannot judge. Old heartbeats
 mean it was not watching, not that workers died, in three cases: when it
@@ -512,9 +523,12 @@ worker carries on with its next assignment.
   (Python code blocked in a call cannot be interrupted from outside), the
   worker retires: the slot that call still occupies cannot be reused, and a
   worker that kept heartbeating would be handed assignments it could never
-  start. From that moment it accepts no work, stops renewing its lease, and
-  publishes `agent.stopping` so the retry is not sent back to it. It tries for
-  up to 10 seconds to report the timeout, then announces that it has stopped
+  start. From that moment it accepts no work and publishes `agent.stopping`
+  so the retry is not sent back to it. If that attempt was its only work it
+  stops renewing its lease at once; if other tasks are still running it keeps
+  the lease until they have been cancelled, so they are not handed to another
+  worker while they still run here. It tries for up to 10 seconds to report
+  the timeout, then cancels that other work, announces that it has stopped
   and ends with exit status 1. If none of those messages gets through, the
   lease running out frees its tasks as for any lost worker. The process cannot
   exit until the stuck call returns, so a supervisor may need to kill it. Give
