@@ -328,6 +328,7 @@ python -m examples.hermes.code_review --provider PROVIDER --model MODEL \
 | [Event contracts and the HTTP API](https://github.com/dekizk/logplane/blob/main/docs/events.md) | Envelope, topics, limits, reading and publishing events |
 | [Local recovery operations](https://github.com/dekizk/logplane/blob/main/RECOVERY.md) | Artifact audits, backup and restore, task-index rebuilds, PM snapshots |
 | [Compatibility and support](https://github.com/dekizk/logplane/blob/main/COMPATIBILITY.md) | Platforms, versioned surfaces, upgrades, release checks |
+| [Testing routine](https://github.com/dekizk/logplane/blob/main/docs/testing.md) | What to run after a merge, the gate trial, the fan-out trial |
 | [Roadmap](https://github.com/dekizk/logplane/blob/main/ROADMAP.md) and [release notes](https://github.com/dekizk/logplane/blob/main/RELEASE_NOTES.md) | Direction, remaining v1.0 gates, and what changed in each release |
 
 ## Trust and scope
@@ -364,7 +365,9 @@ The suite focuses on orchestration failures (restarts, stale attempts, retry
 exhaustion, races, DAG propagation, adapter contracts, telemetry isolation)
 and includes live runs of every demo. See
 [running the release checks](https://github.com/dekizk/logplane/blob/main/COMPATIBILITY.md#running-the-release-checks) for
-the full pre-release procedure.
+the full pre-release procedure, and the
+[testing routine](https://github.com/dekizk/logplane/blob/main/docs/testing.md) for what to run after a merge,
+including the approval-gate and fan-out trials.
 
 ## Status and license
 

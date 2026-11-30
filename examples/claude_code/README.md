@@ -172,6 +172,19 @@ the workflow far past its cap. The cost is Claude Code's client-side estimate
 at API prices: it can differ from your bill, and under a subscription login it
 is not what you are charged. Use `--no-telemetry` to stop reporting usage.
 
+## Check the approval gate
+
+```sh
+.venv/bin/python -m examples.claude_code.gate_trial                       # stand-in agent, free
+.venv/bin/python -m examples.claude_code.gate_trial --agent claude --yes  # real Claude Code, paid
+```
+
+The gate trial runs two tasks behind `--gated-tools Bash,Write,Edit` in a
+scratch repository, answers the approval requests itself, and prints PASS or
+FAIL for eight checks: rule decisions, a slow answer, an unanswered call, an
+expired request, and a denied `git push`. The stand-in replaces only the
+model. See the [testing routine](../../docs/testing.md#the-gate-trial).
+
 ## Tests and status
 
 `tests/test_claude_code_example.py` covers both auth modes, removal of every
@@ -181,5 +194,6 @@ and its opt-out, the read boundary checks, the locked-down flags, prompt
 delivery on stdin, every outcome and failure mapping, timeout, cancellation of
 a running process, the output limit, usage reporting, and an end-to-end run
 through a live bus, all with a stand-in `claude` and no credentials.
+`tests/test_gate_trial.py` runs the gate trial with its stand-in agent.
 
 See [TRIAL_NOTES.md](TRIAL_NOTES.md) for live runs.
