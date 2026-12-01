@@ -25,7 +25,8 @@ to deny. Reported usage: $0.052 and $0.032.
 ### `--auth api-key` (`claude --bare`): the gate does not run
 
 Result: **failed every check, and showed that gated tools must not be used
-with an API key.**
+with an API key.** The worker now refuses `--gated-tools` with
+`--auth api-key`, and the trial no longer offers that run.
 
 - No approval event was recorded in either task: bare mode starts without
   hooks, and passing the hook with `--settings` does not change that.

@@ -15,7 +15,9 @@ then checks the event log and the repository:
 
 ``--agent stand-in`` (the default) replaces only the model: a script makes the
 same tool calls through the same hook, so the run is free and repeatable.
-``--agent claude`` runs the real Claude Code and is paid: two short runs.
+``--agent claude`` runs the real Claude Code through your Claude login and is
+paid: two short runs. The gate is a hook, so there is no API-key variant: the
+worker refuses gated tools where Claude Code runs no hooks.
 """
 
 from __future__ import annotations
@@ -190,6 +192,17 @@ def check_trace(
         matched[topic, call.name] = event
         previous_id = event["id"]
     return matched, None, None
+
+
+def agent_report(events: list[dict], task_id: int) -> Optional[str]:
+    """What the agent said when its attempt ended, for a run that needs explaining."""
+    for event in reversed(task_events(events, task_id, "task.blocked", "task.completed",
+                                      "task.attempt_failed")):
+        payload = event["payload"]
+        text = payload.get("reason") or payload.get("summary")
+        if text:
+            return f"{event['topic']}: {' '.join(str(text).split())}"
+    return None
 
 
 def default_waits(timeout: float) -> tuple[float, float]:
@@ -374,8 +387,6 @@ def main(argv=None) -> int:
                              "claude: the real Claude Code, paid")
     parser.add_argument("--yes", action="store_true",
                         help="with --agent claude: approve two paid Claude Code runs")
-    parser.add_argument("--auth", choices=("login", "api-key"), default="login",
-                        help="with --agent claude: how Claude Code authenticates (default login)")
     parser.add_argument("--claude-command", default="claude")
     parser.add_argument("--model", help="with --agent claude: model alias or name")
     parser.add_argument("--max-budget-usd", type=float, default=0.50,
@@ -394,8 +405,6 @@ def main(argv=None) -> int:
     real = args.agent == "claude"
     if real and not args.yes:
         parser.error("pass --yes to approve two paid Claude Code runs")
-    if not real and args.auth != "login":
-        parser.error("--auth api-key needs --agent claude")
     if shutil.which("git") is None:
         parser.error("git is required")
     if os.name != "posix":
@@ -422,9 +431,9 @@ def main(argv=None) -> int:
     environment = dict(harness.environment)
     environment["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + environment["PYTHONPATH"]
     command = args.claude_command
-    worker_auth = ["--auth", args.auth]
-    if args.auth == "login":
-        worker_auth.append("--load-user-config")
+    # The gate is a hook: it needs a login with the user's configuration
+    # loaded. The worker refuses gated tools in the modes that run no hooks.
+    worker_auth = ["--auth", "login", "--load-user-config"]
     if not real:
         # Only the model is replaced. An empty configuration directory keeps
         # the user's own Claude Code settings out of the run.
@@ -447,7 +456,7 @@ def main(argv=None) -> int:
     if args.model:
         worker_argv += ["--model", args.model]
 
-    evidence: dict = {"passed": False, "agent": args.agent, "auth": args.auth,
+    evidence: dict = {"passed": False, "agent": args.agent, "auth": "login",
                       "timeout_seconds": timeout,
                       "slow_answer_seconds": slow_answer, "approval_wait_seconds": approval_wait,
                       "allow_rules": list(ALLOW_RULES), "deny_rules": list(DENY_RULES)}
@@ -504,6 +513,12 @@ def main(argv=None) -> int:
             wait_task, "wait", slow_answer + approval_wait + timeout + 90)
         repository_facts = {"path": str(repository),
                             "status_after_wait_task": git(repository, "status", "--porcelain")}
+        evidence["repository"] = repository_facts
+        if not task_events(harness.events(APPROVAL_EVENTS), wait_task, *APPROVAL_EVENTS):
+            # Nothing the second task could show; do not pay for it.
+            raise DemoError(
+                "the approval gate never ran: task 1 ended without a single approval event, "
+                "so no tool call reached the hook. Task 2 was not run")
 
         expired_answer = None
         if operator.left:
@@ -556,6 +571,12 @@ def main(argv=None) -> int:
         print(f"  {'pass' if passed else 'FAIL'}  {name.replace('_', ' ')}")
     if "error" in evidence:
         print(f"  error: {evidence['error']}")
+    if not evidence["passed"]:
+        # The agent's own account is usually the quickest explanation.
+        for key in ("wait_task_id", "commit_task_id"):
+            report = agent_report(events, evidence[key]) if key in evidence else None
+            if report:
+                print(f"  task {evidence[key]} ended {report[:600]}")
     print(f"Evidence: {root}")
     print(f"GATE TRIAL ({args.agent}): {'PASS' if evidence['passed'] else 'FAIL'}")
     return 0 if evidence["passed"] else 1

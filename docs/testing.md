@@ -107,9 +107,12 @@ the repository:
 
 With `--agent stand-in` (the default) only the model is replaced: a script
 makes the same tool calls through the same hook, worker, gate and bus. With
-`--agent claude` the real Claude Code makes them; add `--auth api-key` to use
-`claude --bare` with `ANTHROPIC_API_KEY`, which also shows whether the hook
-loads in bare mode. A real model may word a command differently from the
+`--agent claude` the real Claude Code makes them, through your Claude login
+with your user configuration loaded: the gate is a hook, and the worker
+refuses gated tools with an API key, where Claude Code runs no hooks. If no
+approval event is recorded for the first task, the trial stops there, says
+that the gate never ran, and prints the agent's own report.
+A real model may word a command differently from the
 script; the trial then stops with an `out-of-plan` error that names the call
 it expected and the one it got, which is the model departing from the script
 and not a fault in the gate.

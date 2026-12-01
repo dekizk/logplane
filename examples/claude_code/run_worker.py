@@ -45,8 +45,9 @@ def parse_args(argv=None):
     parser.add_argument("--gated-tools", default="", metavar="TOOLS",
                         help="comma-separated tools to grant behind Logplane's approval gate "
                              f"({', '.join(GATEABLE_TOOLS)}); each call waits for a standing "
-                             "rule or `logplane approve`. With --auth login this needs "
-                             "--load-user-config")
+                             "rule or `logplane approve`. Needs --auth login with "
+                             "--load-user-config; refused with --auth api-key, where "
+                             "the gate cannot run")
     parser.add_argument("--approval-wait", type=float, default=3600.0,
                         help="seconds one gated tool call may wait for an answer before it is "
                              "denied; this time does not count against --timeout")
