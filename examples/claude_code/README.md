@@ -83,22 +83,23 @@ NotebookEdit, WebFetch, WebSearch), Claude gets those tools behind Logplane's
 [tool-call approvals](../../docs/operations.md#tool-call-approvals). The worker
 passes a `PreToolUse` hook with `--settings`; each call to a gated tool waits
 for a standing rule or for `logplane approve` / `logplane deny`, and the run
-continues with the answer. The permission mode stays `dontAsk`, so a gated tool
-runs only when the hook allows that call: if the hook does not load, the calls
-are denied, not run.
+continues with the answer. The gate is only in force when that hook loads, so
+the worker refuses to start wherever it would not.
 
-- Hooks do not run in safe mode, so with `--auth login` this needs
-  `--load-user-config`, which also loads your other customizations. The worker
-  refuses to start if your user settings already allow a gated tool.
+- **It needs `--auth login --load-user-config`.** Hooks do not run in safe
+  mode, and loading your configuration also loads your other customizations.
+  The worker refuses to start if your user settings already allow a gated tool.
+- **It is refused with `--auth api-key`.** Bare mode runs no hooks, even one
+  passed with `--settings`. In a live bare run the gate recorded nothing and
+  Claude Code still ran `git status` (see the [trial notes](TRIAL_NOTES.md)),
+  so the `dontAsk` permission mode is not a substitute for the gate.
 - Time spent waiting for an answer does not count against `--timeout`. One
   call waits at most `--approval-wait` seconds (default 3600) and is then
   denied. Raise `--max-turns` and `--max-budget-usd` for multi-step work.
 - **Tried live with `--auth login --load-user-config`** (see the
   [trial notes](TRIAL_NOTES.md)): the hook loaded, approvals were honoured
   under `dontAsk`, the same attempt continued after each answer, an
-  unanswered call was denied, and a deny rule stopped `git push`. `--auth api-key` (`--bare`)
-  has stand-in coverage only; whether a hook passed with `--settings` runs in
-  bare mode is still to be confirmed. If it does not, gated calls are denied.
+  unanswered call was denied, and a deny rule stopped `git push`.
 
 Each call is bounded by a worker timeout, a turn limit (`--max-turns`, default
 4), and Claude Code's own spending stop (`--max-budget-usd`, default $0.50).

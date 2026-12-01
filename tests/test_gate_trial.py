@@ -294,8 +294,47 @@ class GateTrialArgumentTests(unittest.TestCase):
         done = self.run_trial("--timeout", "30", "--slow-answer", "20")
         self.assertEqual(2, done.returncode)
         self.assertIn("--timeout < --slow-answer < --approval-wait", done.stderr)
-        done = self.run_trial("--auth", "api-key")
-        self.assertIn("--auth api-key needs --agent claude", done.stderr)
+        # The gate is a hook, and an API key means no hooks: there is no such run.
+        done = self.run_trial("--agent", "claude", "--yes", "--auth", "api-key")
+        self.assertEqual(2, done.returncode)
+        self.assertIn("unrecognized arguments: --auth api-key", done.stderr)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("git"), "needs POSIX and git")
+    def test_a_run_whose_hook_never_loads_stops_after_the_first_task_and_says_so(self):
+        # What `claude --bare` did in a live run: no hook, and its own report.
+        with tempfile.TemporaryDirectory() as directory:
+            ungated = Path(directory) / "ungated.py"
+            ungated.write_text(
+                "import json, sys\n"
+                "if sys.argv[1:] == ['auth', 'status']:\n"
+                "    print(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai'})); sys.exit(0)\n"
+                "sys.stdin.read()\n"
+                "tools = sys.argv[sys.argv.index('--tools') + 1].split(',')\n"
+                "print(json.dumps({'type': 'system', 'subtype': 'init', 'apiKeySource': 'none',\n"
+                "    'tools': tools + ['StructuredOutput'], 'model': 'm', 'mcp_servers': [],\n"
+                "    'permissionMode': 'dontAsk'}))\n"
+                "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False,\n"
+                "    'num_turns': 1, 'total_cost_usd': 0.0, 'usage': {}, 'modelUsage': {'m': {}},\n"
+                "    'permission_denials': [], 'result': '', 'structured_output':\n"
+                "    {'status': 'blocked', 'reason': 'Write is not available in this session.'}}))\n",
+                encoding="utf-8")
+            evidence = Path(directory) / "evidence"
+            done = subprocess.run(
+                [sys.executable, "-c",
+                 "import sys, pathlib; import examples.claude_code.gate_trial as trial; "
+                 "trial.STAND_IN = pathlib.Path(sys.argv[1]); sys.exit(trial.main(sys.argv[2:]))",
+                 str(ungated), "--output", str(evidence)],
+                cwd=REPO, capture_output=True, text=True, timeout=120,
+                env={**os.environ, "PYTHONPATH": os.pathsep.join([str(REPO / "src"), str(REPO)])})
+            self.assertEqual(1, done.returncode, done.stdout[-2000:] + done.stderr[-2000:])
+            self.assertIn("the approval gate never ran", done.stdout)
+            self.assertIn("task 1 ended task.blocked: Write is not available in this session.",
+                          done.stdout)
+            self.assertIn("GATE TRIAL (stand-in): FAIL", done.stdout)
+            summary = json.loads((evidence / "summary.json").read_text())
+            self.assertFalse(summary["passed"])
+            self.assertNotIn("commit_task_id", summary)
+            self.assertEqual([], json.loads((evidence / "approval-events.json").read_text()))
 
 
 if __name__ == "__main__":

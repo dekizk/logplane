@@ -27,10 +27,12 @@ every mode; this adapter cannot switch those off.
 Edit, Write and so on). Each call to one then goes through Logplane's approval
 gate (``logplane gate claude-hook``, a ``PreToolUse`` hook passed with
 ``--settings``): a standing rule or a human settles it while the run waits.
-The permission mode stays ``dontAsk``, so a gated tool runs only when the hook
-allows that call; if the hook does not load, the calls are denied, not run.
-Hooks do not run in safe mode, so with ``login`` this needs
-``load_user_config``, which also loads your other customizations.
+The gate is only in force when that hook loads, so ``gated_tools`` is refused
+wherever it would not: in safe mode (with ``login`` it needs
+``load_user_config``, which also loads your other customizations) and with
+``api-key``, because bare mode runs no hooks at all. The permission mode stays
+``dontAsk`` as a second barrier, but do not rely on it alone: in a live bare
+run with no hook, Claude Code still ran ``git status`` (see TRIAL_NOTES.md).
 """
 
 from __future__ import annotations
@@ -515,6 +517,11 @@ class ClaudeCodeExecutor:
                 raise ValueError(
                     "--gated-tools with --auth login needs --load-user-config: the approval "
                     "gate is a hook, and safe mode does not run hooks")
+            if auth == "api-key":
+                raise ValueError(
+                    "--gated-tools cannot be used with --auth api-key: the approval gate is "
+                    "a hook, and claude --bare does not run hooks, so tool calls would never "
+                    "reach it. Use --auth login --load-user-config")
         base = dict(os.environ if environment is None else environment)
         self.removed_variables: list[str] = []
         self.auth_method: Optional[str] = None

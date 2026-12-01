@@ -277,7 +277,10 @@ class ClaudeCodeExecutorTests(unittest.TestCase):
         self.assertEqual(["Glob", "Grep", "Read", "StructuredOutput"], executor.last_report[1]["tools"])
 
     def gated(self, **kwargs):
-        kwargs.setdefault("auth", "api-key")
+        # The gate is a hook, so it needs a login with user configuration loaded.
+        kwargs.setdefault("auth", "login")
+        if kwargs["auth"] == "login":
+            kwargs.setdefault("load_user_config", True)
         return dict(gated_tools=("Bash", "Edit"), gate_bus_url="http://127.0.0.1:8765",
                     gate_actor="claude", **kwargs)
 
@@ -338,7 +341,8 @@ class ClaudeCodeExecutorTests(unittest.TestCase):
             (dict(gated_tools=("Agent",), gate_bus_url="u", gate_actor="a"), "may only name"),
             (dict(gated_tools=("Bash",)), "gate_bus_url"),
             (self.gated(gate_command=()), "gate_command"),
-            (self.gated(auth="login"), "safe mode does not run hooks"),
+            (self.gated(load_user_config=False), "safe mode does not run hooks"),
+            (self.gated(auth="api-key"), "claude --bare does not run hooks"),
         ):
             with self.subTest(message=message):
                 kwargs.setdefault("auth", "api-key")
@@ -349,12 +353,25 @@ class ClaudeCodeExecutorTests(unittest.TestCase):
         (self.config / "settings.json").write_text(json.dumps(
             {"permissions": {"allow": ["Read(./**)", "Bash(npm test:*)"]}}))
         with self.assertRaisesRegex(ValueError, "without the approval gate"):
-            self.executor(**self.gated(auth="login", load_user_config=True))
+            self.executor(**self.gated())
         (self.config / "settings.json").write_text(json.dumps(
             {"permissions": {"allow": ["Read(./**)"]}}))
-        outcome, _ = self.run_one(**self.gated(auth="login", load_user_config=True))
+        outcome, _ = self.run_one(**self.gated())
         self.assertIsInstance(outcome, Completed)
         self.assertNotIn("--safe-mode", self.invocation()["argv"])
+
+    def test_gated_tools_are_refused_with_an_api_key(self):
+        # Bare mode runs no hooks: in a live run the gate recorded nothing and
+        # a command ran anyway. Refuse before any work, whatever else is set.
+        for extra in ({}, {"read_only_tools": True}, {"approval_wait": 60}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(
+                    ValueError, "--gated-tools cannot be used with --auth api-key"):
+                self.executor(**self.gated(auth="api-key", **extra))
+        self.assertFalse(self.log.exists(), "Claude Code must not have been started")
+        # Without gated tools an API key still works.
+        outcome, _ = self.run_one(auth="api-key")
+        self.assertIsInstance(outcome, Completed)
+        self.assertIn("--bare", self.invocation()["argv"])
 
     def test_worker_flag_parses_gated_tools(self):
         args = parse_args(["--auth", "api-key", "--working-directory", str(self.work),
