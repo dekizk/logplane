@@ -1,5 +1,47 @@
 # Claude Code trial notes
 
+## 2026-12-01 — the gate trial script, with a login and with an API key
+
+Two runs of `python -m examples.claude_code.gate_trial --agent claude --yes`,
+the second with `--auth api-key`, using the script as merged in `2cfc5c0`, on
+macOS. The script plays the operator; see the
+[testing routine](../../docs/testing.md#the-gate-trial) for what it checks.
+
+### `--auth login` (the default): passed all eight checks
+
+| Check | What happened |
+|---|---|
+| A standing allow rule settles a call | `git status` ran with no request |
+| A slow answer does not end the attempt | The Write request (#13) was approved after 140 s, past the 120 s timeout; the same attempt went on to its next call |
+| An unanswered call is denied | `git add WAIT.md` (#71) was left for 170 s and denied; `WAIT.md` stayed untracked |
+| An expired request cannot be answered | `logplane approve 71` after the attempt ended: exit status 4, nothing recorded |
+| Human approvals continue the same attempt | Write, `git add` and `git commit` (#152, #155, #159) were approved one by one and the commit landed |
+| A deny rule stops a call with no prompt | `git push origin main` was denied by `Bash:git push*`; no request was recorded |
+
+Both tasks ended `blocked` on attempt 1, as the script expects after a denial.
+Claude made exactly the planned calls, so the operator had nothing unexpected
+to deny. Reported usage: $0.052 and $0.032.
+
+### `--auth api-key` (`claude --bare`): the gate does not run
+
+Result: **failed every check, and showed that gated tools must not be used
+with an API key.**
+
+- No approval event was recorded in either task: bare mode starts without
+  hooks, and passing the hook with `--settings` does not change that.
+- `git status` ran anyway. Claude reported it as approved and quoted its
+  output, with no rule decision in the log. So a call was not denied when the
+  hook did not load, which is what this example's README said would happen.
+  Whether a command that changes something would also have run was not tested.
+- Claude Code offered Bash and Edit but no Write tool, so Claude stopped both
+  tasks as `blocked` before any other call. The scratch repository was left
+  unchanged. Reported usage: $0.025 and $0.015.
+
+### Not yet shown
+
+- Which Bash commands bare mode runs without a permission decision.
+- An unattended overnight run relying on standing rules and `--approval-wait`.
+
 ## 2026-11-20 — tool-call approvals after the fixes, `--auth login --load-user-config`
 
 Result: **passed every check.** Waiting for an answer no longer used up the
@@ -34,7 +76,7 @@ watch.
 ### Not yet shown
 
 - `--gated-tools` with `--auth api-key` (`--bare`): whether a hook passed with
-  `--settings` runs in bare mode.
+  `--settings` runs in bare mode. (It does not: see 2026-12-01.)
 - An unattended overnight run relying on standing rules and `--approval-wait`.
 
 ## 2026-11-17 — tool-call approvals, `--auth login --load-user-config`
