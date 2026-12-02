@@ -374,7 +374,7 @@ including the approval-gate and fan-out trials.
 logplane was called agent-bus before v0.13.0; if you used it under that name,
 follow the [migration steps](https://github.com/dekizk/logplane/blob/main/RELEASE_NOTES.md#migrating-from-agent-bus).
 
-Current release: **v0.15.0**, tool-call approvals and recovery from outages, limits and stopped workers. See the
+Current release: **v0.15.1**, tool-call approvals and recovery from outages, limits and stopped workers. See the
 [release notes](https://github.com/dekizk/logplane/blob/main/RELEASE_NOTES.md) and the [roadmap](https://github.com/dekizk/logplane/blob/main/ROADMAP.md) for the path to
 v1.0. Licensed under the [MIT License](https://github.com/dekizk/logplane/blob/main/LICENSE). Copyright (c) 2026 deki. See
 [credits and acknowledgements](https://github.com/dekizk/logplane/blob/main/CONTRIBUTORS.md).

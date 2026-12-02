@@ -61,6 +61,25 @@ What this does not show:
   of a long history with many assignments has not been made linear. The
   indexes are not kept in the projection between passes.
 
+## One read of the tasks per pass, 2026-12-02
+
+Measured in the same virtual machine with the same command, v0.15.0 against
+v0.15.1. The planner used to scan the tasks once for each kind of decision
+(cancellations, deadlines, pauses, expiries, failed dependencies and so on)
+before it reached assignment; it now gathers the first candidate of every kind
+in one scan. Its choices are unchanged.
+
+| Open tasks | All workers busy ms, v0.15.0 → v0.15.1 | One slot free ms | New workflows ms |
+| ---: | ---: | ---: | ---: |
+| 200 | 0.42 → 0.25 | 1.06 → 0.92 | 0.32 → 0.17 |
+| 1,000 | 2.14 → 1.03 | 5.17 → 4.46 | 1.85 → 0.91 |
+| 3,000 | 6.28 → 3.41 | 16.2 → 14.0 | 5.70 → 2.66 |
+
+The pass that finds nothing to do, and the one that records a default policy,
+take about half as long. The pass that makes an assignment gains little: most
+of its time goes on choosing a worker for each eligible task, which this
+change does not touch.
+
 ## Live fan-out trial on real hardware, 2026-11-30
 
 `python scripts/fanout_trial.py --tasks 1000` on a MacBook Pro, at `main`

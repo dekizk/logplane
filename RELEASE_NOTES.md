@@ -1,5 +1,72 @@
 # Release notes
 
+## v0.15.1 — 2026-12-02
+
+Faster planning, reused connections to the bus, and event streams that recover
+from a dead socket. No event, executor-wire, database or backup format
+changes.
+
+Behaviour that changes on upgrade:
+
+- **Workers and the coordinator reconnect a silent event stream.** The bus
+  sends something on every stream at least every 15 seconds, so 30 seconds of
+  silence means the connection is gone, as happens to an open socket when a
+  laptop sleeps. Both now reconnect after that long and resume from the last
+  event they read. A worker did this before only when a disconnect timeout
+  was set. For the coordinator a reconnect starts the usual one-lease grace
+  before it expires anyone for silence. A worker left idle against a bus older
+  than 0.15.0, which could starve a stream of keepalives, reconnects every 30
+  seconds; that is harmless.
+- **`BusClient` and `ObserverClient` reuse connections.** A client keeps its
+  connection to the bus open between requests and replaces one that has been
+  idle for 2 seconds, well before the bus closes it at 5. `BusClient` gains
+  `close()`, works as a context manager, and accepts your own `httpx.Client`
+  as `client=`. It creates its `.offsets` directory when it first saves an
+  offset, not when it is constructed, so a client that only publishes or
+  queries leaves no directory behind.
+- **Repeating `logplane approve` or `logplane deny` is safe.** Running the
+  same answer again returns the answer already recorded, including after the
+  attempt has ended, where it used to report the request as expired. A
+  different answer to a request that already has one is refused as already
+  resolved.
+- **`logplane.worker.HEARTBEAT_SECONDS` is gone.** It was read once at import
+  and nothing used it. Call `configured_heartbeat_seconds()`.
+
+Also in this release:
+
+- **The coordinator reads the tasks once per planning pass.** Each kind of
+  decision used to scan them again. Its choices are unchanged. In the planning
+  benchmark, a pass with every worker busy and 3,000 tasks waiting went from
+  6.3 ms to 3.4 ms; see `benchmarks/PLANNING_RESULTS.md`.
+- **`logplane doctor` and the task and workflow listings** build their view of
+  worker load and workflow limits once per command instead of once per task.
+- **The bus starts without rescanning history.** The tables that keep external
+  origins and supersessions unique were refilled from every `task.created`
+  event at each start. They are now filled only when they are created: on a
+  new database, on the first start after an upgrade that adds them, and after
+  a restore.
+- **`ObserverClient.iter_events`** shares its checks with `BusClient`. It still
+  raises `ValueError` for a malformed history, with different wording.
+
+Examples, trials and documentation (in the repository, not the wheel):
+
+- **The Claude Code worker refuses `--gated-tools` with `--auth api-key`.**
+  The approval gate is a hook, and `claude --bare` runs no hooks: in a live
+  run the gate recorded nothing and Claude Code still ran `git status`. Use
+  `--auth login --load-user-config`. The example's README no longer says such
+  a call would be denied.
+- **Two trials are now scripts.**
+  `python -m examples.claude_code.gate_trial` checks the approval gate end to
+  end and prints PASS or FAIL, with a stand-in agent by default and the real
+  Claude Code with `--agent claude --yes`. `python scripts/fanout_trial.py`
+  runs one workflow of 1,000 or more tasks. `docs/testing.md` says what to run
+  after a merge.
+- **Both passed on real hardware, against v0.15.0.** 1,022 tasks ran in
+  54.6 s with the next assignment within 41 ms of a completion at the 95th
+  percentile, and the gate trial passed all eight checks against Claude Code
+  with a login. The results are in `benchmarks/PLANNING_RESULTS.md` and
+  `examples/claude_code/TRIAL_NOTES.md`.
+
 ## v0.15.0 — 2026-11-28
 
 Tool-call approvals, and a set of changes that let work survive the things
