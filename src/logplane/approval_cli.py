@@ -76,10 +76,9 @@ def run(args, client, *, stdout: TextIO, stderr: TextIO, clock, render) -> int:
 
 
 def _publish(args, intent: dict) -> dict:
-    headers = {"Authorization": f"Bearer {args.token}"} if args.token else {}
-    response = httpx.post(f"{args.url}/events", json=intent, headers=headers, timeout=10)
-    response.raise_for_status()
-    return response.json()
+    from logplane.cli import _publish_event
+
+    return _publish_event(args.url, args.token, intent)
 
 
 def _list(args, client, *, stdout, clock, render) -> int:
@@ -141,19 +140,6 @@ def _resolve(args, client, *, stdout, stderr, render) -> int:
             f"event #{args.request_event} is not an approval request; "
             "run `logplane approvals` for the waiting ones")
     requested = request["payload"]
-    from logplane.operator_controls import read_snapshot
-
-    state = read_snapshot(client)[0]
-    task = state.tasks.get(requested["task_id"])
-    if (
-        task is None
-        or task.assignment_id != requested["assignment_id"]
-        or task.status not in ACTIVE_TASK_STATUSES
-    ):
-        print(f"logplane: approval request #{args.request_event} has expired: its attempt "
-              "has ended, so an answer would reach nobody. Nothing was recorded.",
-              file=stderr)
-        return 4
     decision = ALLOW if args.command == "approve" else DENY
     payload = {
         "task_id": requested["task_id"],
@@ -166,12 +152,50 @@ def _resolve(args, client, *, stdout, stderr, render) -> int:
         raise ValueError("--reason must not be empty")
     if reason:
         payload["reason"] = reason
-    event = _publish(args, {
-        "topic": "approval.resolved", "actor": "human", "payload": payload,
-        "caused_by": args.request_event, "schema_version": 2,
-        "idempotency_key": args.idempotency_key
-        or f"operator:approval:{args.request_event}",
-    })
+    idempotency_key = args.idempotency_key or f"operator:approval:{args.request_event}"
+    intent = {
+        "topic": "approval.resolved",
+        "actor": "human",
+        "payload": payload,
+        "caused_by": args.request_event,
+        "schema_version": 2,
+        "idempotency_key": idempotency_key,
+    }
+    resolutions = client.query_all(
+        after_id=args.request_event,
+        topics=["approval.resolved"],
+        correlation_id=request.get("correlation_id"),
+    )
+    prior = next(
+        (event for event in resolutions if event.get("caused_by") == args.request_event),
+        None,
+    )
+    if (
+        prior is not None
+        and prior.get("actor") == "human"
+        and prior.get("idempotency_key") == idempotency_key
+        and prior.get("schema_version") == 2
+        and prior.get("payload") == payload
+    ):
+        event = prior
+    else:
+        if prior is None:
+            from logplane.operator_controls import read_snapshot
+
+            state = read_snapshot(client)[0]
+            task = state.tasks.get(requested["task_id"])
+            if (
+                task is None
+                or task.assignment_id != requested["assignment_id"]
+                or task.status not in ACTIVE_TASK_STATUSES
+            ):
+                print(
+                    f"logplane: approval request #{args.request_event} has expired: its attempt "
+                    "has ended, so an answer would reach nobody. Nothing was recorded.",
+                    file=stderr,
+                )
+                return 4
+        event = _publish(args, intent)
     verdict = "Approved" if decision == ALLOW else "Denied"
     render(event, args, stdout,
            f"{verdict} {requested['tool_name']} for task {requested['task_id']} · "

@@ -471,13 +471,8 @@ def main(
         elif args.command in {'cancel', 'retry', 'decide'}:
             from logplane.operator_controls import intervene
 
-            def publish(intent):
-                headers = {'Authorization': f'Bearer {args.token}'} if args.token else {}
-                response = httpx.post(f'{args.url}/events', json=intent, headers=headers, timeout=10)
-                response.raise_for_status()
-                return response.json()
-
-            value = intervene(client, publish, command=args.command, task_id=args.task_id,
+            value = intervene(client, lambda intent: _publish_event(args.url, args.token, intent),
+                              command=args.command, task_id=args.task_id,
                               reason=getattr(args, 'reason', None),
                               anchor=getattr(args, 'failed_event', getattr(args, 'decision_event', None)),
                               additional_retries=getattr(args, 'additional_retries', None),
@@ -920,6 +915,13 @@ def _run_local_command(
     return 2
 
 
+def _publish_event(url: str, token: Optional[str], intent: dict) -> dict:
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    response = httpx.post(f"{url}/events", json=intent, headers=headers, timeout=10)
+    response.raise_for_status()
+    return response.json()
+
+
 def _render_simple(value: dict, args: argparse.Namespace, stdout: TextIO, text: str) -> None:
     if args.json:
         print(json.dumps(value, indent=2, sort_keys=True), file=stdout)
@@ -930,6 +932,15 @@ def _render_simple(value: dict, args: argparse.Namespace, stdout: TextIO, text: 
 def _coordination_snapshot(client: ObserverClient):
     events = client.query_all(topics=list(PROJECTION_TOPICS))
     return build_projection(events), events
+
+
+def _replay_with_ignored_count(events: list[dict]) -> tuple[CoordinationProjection, int]:
+    state = CoordinationProjection()
+    ignored = 0
+    for event in events:
+        if not apply_event(state, event):
+            ignored += 1
+    return state, ignored
 
 
 def _format_discovery(value, kind):
@@ -957,8 +968,11 @@ def _format_discovery(value, kind):
 
 def _doctor(client: ObserverClient, *, now: float, lease_seconds: float) -> dict:
     health = client.health()
-    state, events = _coordination_snapshot(client)
-    workers = worker_views(state, now=now, lease_seconds=lease_seconds)
+    events = client.query_all(topics=list(PROJECTION_TOPICS))
+    state, invalid_count = _replay_with_ignored_count(events)
+    index = state.planning_index()
+    selected = state.next_assignment_candidate(now, lease_seconds, index=index)
+    workers = worker_views(state, now=now, lease_seconds=lease_seconds, index=index)
     warnings = []
     if any(
         task.status == "open" and not state.workflow_is_paused(task.correlation_id)
@@ -991,6 +1005,8 @@ def _doctor(client: ObserverClient, *, now: float, lease_seconds: float) -> dict
             task.task_id,
             now=now,
             lease_seconds=lease_seconds,
+            index=index,
+            selected_candidate=selected,
         )["code"]
         in reconciliation_codes
         for task in state.tasks.values()
@@ -1008,9 +1024,6 @@ def _doctor(client: ObserverClient, *, now: float, lease_seconds: float) -> dict
             warnings.append(
                 f"{pending_reconciliation} task(s) appear to await PM reconciliation; verify the PM is running."
             )
-    # Reducer validity is diagnosed in one linear replay below; avoid treating
-    # deliberately stale historical outcomes as corruption.
-    invalid_count = _ignored_event_count(events)
     return {
         "ok": bool(health.get("ok")),
         "bus_url": client.base_url,
@@ -1026,15 +1039,6 @@ def _doctor(client: ObserverClient, *, now: float, lease_seconds: float) -> dict
         "pm": pm,
         "warnings": warnings,
     }
-
-
-def _ignored_event_count(events: list[dict]) -> int:
-    state = CoordinationProjection()
-    ignored = 0
-    for event in events:
-        if not apply_event(state, event):
-            ignored += 1
-    return ignored
 
 
 def _tail(client: ObserverClient, args: argparse.Namespace, stdout: TextIO) -> int:

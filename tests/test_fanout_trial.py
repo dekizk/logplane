@@ -136,6 +136,51 @@ class FanoutTrialTests(unittest.TestCase):
     def test_refill_p95_uses_nearest_rank(self):
         self.assertEqual(19, fanout_trial.percentile(list(range(1, 21)), 0.95))
 
+    def test_planning_cost_prefers_busiest_backlog_over_late_end_spike(self):
+        events = [
+            {"id": 1, "ts": 1.0, "topic": "agent.registered", "actor": "w",
+             "payload": {"name": "w", "instance_id": "w1", "capacity": 4, "capabilities": []}},
+        ]
+        eid = 2
+        for tid in range(1, 11):
+            events.append({"id": eid, "ts": 2.0, "topic": "task.created", "actor": "human",
+                           "correlation_id": "wf",
+                           "payload": {"task_id": tid, "title": f"t{tid}",
+                                       "retry_policy": {"max_retries": 0}, "depends_on": []}})
+            eid += 1
+        # During the backlog (8 open), 2 slots are busy; at the end (1 open), 3 slots are busy.
+        for tid in (1, 2):
+            events.append({"id": eid, "ts": 3.0, "topic": "task.assigned", "actor": "pm",
+                           "correlation_id": "wf",
+                           "payload": {"task_id": tid, "assignment_id": f"task:{tid}:attempt:1",
+                                       "attempt": 1, "assignee": "w", "worker_instance_id": "w1"}})
+            eid += 1
+        for tid in (1, 2):
+            events.append({"id": eid, "ts": 4.0, "topic": "task.completed", "actor": "w",
+                           "correlation_id": "wf",
+                           "payload": {"task_id": tid, "assignment_id": f"task:{tid}:attempt:1",
+                                       "worker_instance_id": "w1", "summary": "ok"}})
+            eid += 1
+        for tid in (3, 4, 5, 6, 7):
+            events.append({"id": eid, "ts": 5.0, "topic": "task.assigned", "actor": "pm",
+                           "correlation_id": "wf",
+                           "payload": {"task_id": tid, "assignment_id": f"task:{tid}:attempt:1",
+                                       "attempt": 1, "assignee": "w", "worker_instance_id": "w1"}})
+            eid += 1
+            events.append({"id": eid, "ts": 5.5, "topic": "task.completed", "actor": "w",
+                           "correlation_id": "wf",
+                           "payload": {"task_id": tid, "assignment_id": f"task:{tid}:attempt:1",
+                                       "worker_instance_id": "w1", "summary": "ok"}})
+            eid += 1
+        for tid in (8, 9, 10):
+            events.append({"id": eid, "ts": 6.0, "topic": "task.assigned", "actor": "pm",
+                           "correlation_id": "wf",
+                           "payload": {"task_id": tid, "assignment_id": f"task:{tid}:attempt:1",
+                                       "attempt": 1, "assignee": "w", "worker_instance_id": "w1"}})
+            eid += 1
+        sample = fanout_trial.planning_cost(events, pool=4, repeats=1)
+        self.assertGreaterEqual(sample["open_tasks"], 5)
+
     def test_sizes_the_coordinator_would_refuse_are_rejected_first(self):
         done = subprocess.run([sys.executable, str(SCRIPT), "--tasks", "100", "--join-size", "500"],
                               capture_output=True, text=True, timeout=60)

@@ -540,6 +540,24 @@ class ApprovalCliTests(ApprovalStorageCase):
         again = json.loads(self.run_cli("approve", str(request["id"]), "--json")[1])
         self.assertEqual(first["id"], again["id"])
 
+    def test_retrying_the_same_answer_after_attempt_completion_remains_idempotent(self):
+        request = self.request()
+        first = json.loads(self.run_cli("approve", str(request["id"]), "--json")[1])
+        self.worker.publish(
+            "task.completed",
+            {"task_id": 1, "assignment_id": ASSIGNMENT_ID, "worker_instance_id": "coder-1",
+             "summary": "done"},
+            caused_by=self.assigned["id"],
+        )
+        code, out, err = self.run_cli("approve", str(request["id"]), "--json")
+        self.assertEqual((0, ""), (code, err))
+        self.assertEqual(first["id"], json.loads(out)["id"])
+        # A conflicting answer after completion still surfaces the bus refusal, not "expired".
+        code, _, err = self.run_cli("deny", str(request["id"]), "--reason", "too late",
+                                    "--idempotency-key", "other-key")
+        self.assertEqual(4, code)
+        self.assertIn("already resolved", err)
+
     def test_ended_attempts_are_not_listed_as_waiting(self):
         self.request()
         bus.append_event("task.cancel_requested", "human", {"task_id": 1, "reason": "stop"})

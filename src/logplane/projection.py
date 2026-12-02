@@ -333,8 +333,10 @@ class PMState:
             return worker.capacity
         return min(worker.capacity, policy.max_active_assignments)
 
-    def agent_limit_reached(self, worker: WorkerRecord) -> bool:
-        return self.worker_load(worker) >= self.agent_limit(worker)
+    def agent_limit_reached(
+        self, worker: WorkerRecord, index: Optional["PlanningIndex"] = None
+    ) -> bool:
+        return self.worker_load(worker, index) >= self.agent_limit(worker)
 
     def workflow_active_tasks(self, correlation_id: Optional[str]) -> list[TaskRecord]:
         if correlation_id is None:
@@ -578,9 +580,11 @@ class PMState:
         now: float,
         lease_seconds: float,
         skip_task_ids: frozenset[int] = frozenset(),
+        index: Optional["PlanningIndex"] = None,
     ) -> Optional[tuple[TaskRecord, WorkerRecord]]:
         """Choose a workflow fairly, then use priority within that workflow."""
-        index = self.planning_index()
+        if index is None:
+            index = self.planning_index()
         candidates = self.ready_assignment_candidates(
             now, lease_seconds, skip_task_ids, index
         )

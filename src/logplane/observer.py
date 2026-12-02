@@ -8,6 +8,8 @@ from typing import Iterator, Optional
 
 import httpx
 
+from logplane.client import _iter_event_pages, pooled_client
+
 
 class ObserverClient:
     """Read logplane history without exposing any state-mutating method."""
@@ -22,7 +24,7 @@ class ObserverClient:
         self.base_url = base_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
         self._owns_client = client is None
-        self._client = client or httpx.Client(headers=self._headers, timeout=10)
+        self._client = client or pooled_client(self._headers)
 
     def close(self) -> None:
         if self._owns_client:
@@ -92,31 +94,14 @@ class ObserverClient:
     def iter_events(self, *, through_id: int, after_id: int = 0,
                     topics: Optional[list[str]] = None, page_size: int = 1000):
         """Stream a fixed prefix in bounded pages, without offsets or writes."""
-        if type(through_id) is not int or type(after_id) is not int or not 0 <= after_id <= through_id:
-            raise ValueError("history bounds must be ordered nonnegative integers")
-        if type(page_size) is not int or not 1 <= page_size <= 10000:
-            raise ValueError("invalid history page size")
-        cursor = after_id
-        while cursor < through_id:
-            page = self.query(after_id=cursor, topics=topics, limit=page_size)
-            if not isinstance(page, list) or len(page) > page_size:
-                raise ValueError("history response exceeds its page limit")
-            if not page:
-                return
-            for event in page:
-                if not isinstance(event, dict):
-                    raise ValueError("history contains a non-event")
-                event_id = event.get("id")
-                if type(event_id) is not int or event_id <= cursor:
-                    raise ValueError("history is not strictly ordered")
-                if event_id > through_id:
-                    return
-                if not isinstance(event.get("payload"), dict) or (topics and event.get("topic") not in topics):
-                    raise ValueError("history contains a malformed or incorrectly filtered event")
-                cursor = event_id
-                yield event
-            if len(page) < page_size:
-                return
+        return _iter_event_pages(
+            self.query,
+            after_id=after_id,
+            through_id=through_id,
+            topics=topics,
+            page_size=page_size,
+            error_type=ValueError,
+        )
 
     def subscribe(
         self,
@@ -147,6 +132,9 @@ class ObserverClient:
                     connected_once = True
                     backoff = 1.0
                     for line in response.iter_lines():
+                        if line.startswith(":"):
+                            backoff = 1.0
+                            continue
                         if not line.startswith("data: "):
                             continue
                         event = json.loads(line[len("data: ") :])

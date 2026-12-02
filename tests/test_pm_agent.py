@@ -1399,6 +1399,10 @@ class PMMainTests(unittest.TestCase):
             fake_bus.query_calls,
         )
         self.assertEqual(expected, fake_bus.subscribe_calls[0]["topics"])
+        self.assertEqual(
+            pm_agent.STREAM_READ_TIMEOUT_SECONDS,
+            fake_bus.subscribe_calls[0]["stream_timeout"],
+        )
         self.assertEqual(set(COORDINATION_TOPICS), set(pm_agent.PM_TOPICS))
         self.assertLessEqual(set(COORDINATION_TOPICS), set(KNOWN_TOPICS))
         self.assertTrue(set(INTEGRATION_TOPICS).isdisjoint(pm_agent.PM_TOPICS))

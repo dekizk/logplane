@@ -878,6 +878,42 @@ class BusApiTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(bus._read_api_token())
 
+    def test_init_db_backfills_claim_tables_only_when_missing(self):
+        first = bus.append_event(
+            "task.created",
+            "human",
+            {
+                "title": "original",
+                "external_origin": {"system": "jira", "task_ref": "PROJ-1"},
+            },
+        )
+        bus.append_event(
+            "task.created",
+            "human",
+            {
+                "title": "replacement",
+                "supersedes_task_id": first["payload"]["task_id"],
+                "supersession_reason": "updated",
+            },
+        )
+        # Re-running init_db on an initialized database must not scan events.
+        with patch("logplane.bus.json.loads", side_effect=AssertionError("unexpected rescan")):
+            bus.init_db()
+        # Dropping the derived claim tables (as restore does) triggers backfill.
+        with bus.db() as conn:
+            conn.execute("DROP TABLE external_origin_claims")
+            conn.execute("DROP TABLE task_supersession_claims")
+        bus.init_db()
+        with bus.db() as conn:
+            origins = conn.execute(
+                "SELECT system, task_ref FROM external_origin_claims"
+            ).fetchall()
+            supersessions = conn.execute(
+                "SELECT task_id FROM task_supersession_claims"
+            ).fetchall()
+        self.assertEqual([("jira", "PROJ-1")], [(r["system"], r["task_ref"]) for r in origins])
+        self.assertEqual([first["payload"]["task_id"]], [r["task_id"] for r in supersessions])
+
 
 if __name__ == "__main__":
     unittest.main()

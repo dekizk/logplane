@@ -36,8 +36,8 @@ class OffsetTests(unittest.TestCase):
                 offset_dir=Path(directory),
             )
             for line in ('data: {broken', 'data: {"topic":"task.created"}'):
-                with self.subTest(line=line), patch(
-                    "logplane.client.httpx.stream", return_value=FakeResponse(line)
+                with self.subTest(line=line), patch.object(
+                    client._client, "stream", return_value=FakeResponse(line)
                 ):
                     with self.assertRaises(BusProtocolError):
                         list(client._stream_once(None, 0))
@@ -52,7 +52,7 @@ class OffsetTests(unittest.TestCase):
                 actor="human",
                 offset_dir=Path(directory),
             )
-            with patch("logplane.client.httpx.post", return_value=response) as post:
+            with patch.object(client._client, "post", return_value=response) as post:
                 self.assertEqual(
                     {"id": 7},
                     client.cancel_task(4, reason=" superseded "),
@@ -74,7 +74,7 @@ class OffsetTests(unittest.TestCase):
                 actor="worker",
                 offset_dir=Path(directory),
             )
-            with patch("logplane.client.httpx.stream") as stream:
+            with patch.object(client._client, "stream") as stream:
                 self.assertEqual([], list(client.subscribe(stop_event=stop)))
         stream.assert_not_called()
 
@@ -153,8 +153,8 @@ class OffsetTests(unittest.TestCase):
                 actor="pm",
                 offset_dir=Path(directory),
             )
-            with patch(
-                "logplane.client.httpx.stream", return_value=FakeResponse()
+            with patch.object(
+                client._client, "stream", return_value=FakeResponse()
             ) as stream_request:
                 events = list(
                     client._stream_once(
@@ -183,7 +183,7 @@ class OffsetTests(unittest.TestCase):
                 actor="agent",
                 offset_dir=Path(directory),
             )
-            with patch("logplane.client.httpx.post", return_value=response) as post:
+            with patch.object(client._client, "post", return_value=response) as post:
                 client.publish(
                     "custom.tick",
                     {},
@@ -194,7 +194,7 @@ class OffsetTests(unittest.TestCase):
                         "version": None,
                     },
                 )
-            with patch("logplane.client.httpx.get", return_value=response) as get:
+            with patch.object(client._client, "get", return_value=response) as get:
                 client.query(correlation_id="workflow-one")
 
         self.assertEqual(
@@ -220,7 +220,7 @@ class OffsetTests(unittest.TestCase):
                 actor="worker",
                 offset_dir=Path(directory),
             )
-            with patch("logplane.client.httpx.get", return_value=response) as get:
+            with patch.object(client._client, "get", return_value=response) as get:
                 self.assertEqual({"id": 7}, client.get_event(7))
         self.assertEqual("http://127.0.0.1:8765/events/7", get.call_args.args[0])
         with self.assertRaises(ValueError):
@@ -255,6 +255,61 @@ class OffsetTests(unittest.TestCase):
                 for call in query.call_args_list
             ],
         )
+
+    def test_offset_directory_is_created_lazily_on_save(self):
+        with tempfile.TemporaryDirectory() as directory:
+            offset_dir = Path(directory) / "never-saved"
+            with BusClient(
+                "http://127.0.0.1:8765",
+                actor="agent",
+                offset_dir=offset_dir,
+            ) as client:
+                self.assertFalse(offset_dir.exists())
+                self.assertEqual(0, client.load_offset())
+                self.assertFalse(offset_dir.exists())
+                client.save_offset(3)
+                self.assertTrue(offset_dir.exists())
+                self.assertEqual(3, client.load_offset())
+
+    def test_pooled_connections_are_dropped_before_the_bus_closes_them(self):
+        # The bus closes a connection idle for uvicorn's keep-alive timeout. A
+        # request on a connection being closed fails, so the clients must stop
+        # reusing one well before that, with room for scheduling delays.
+        import uvicorn
+
+        from logplane import client as client_module
+        from logplane.observer import ObserverClient
+
+        bus_closes_after = uvicorn.Config("logplane.bus:app").timeout_keep_alive
+        self.assertLessEqual(client_module.IDLE_CONNECTION_SECONDS, bus_closes_after / 2)
+        self.assertGreater(client_module.IDLE_CONNECTION_SECONDS, 0)
+
+        def idle_limits(make):
+            with patch.object(client_module.httpx, "Client") as constructor:
+                make()
+            (_, kwargs), = constructor.call_args_list
+            return kwargs["limits"].keepalive_expiry, kwargs["timeout"], kwargs["headers"]
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(
+                (client_module.IDLE_CONNECTION_SECONDS, 10, {"Authorization": "Bearer secret"}),
+                idle_limits(lambda: BusClient("http://127.0.0.1:8765", actor="agent",
+                                              offset_dir=Path(directory), token="secret")))
+        self.assertEqual(
+            (client_module.IDLE_CONNECTION_SECONDS, 10, {}),
+            idle_limits(lambda: ObserverClient("http://127.0.0.1:8765")))
+        # A client the caller supplies is used as given.
+        own = httpx.Client()
+        try:
+            self.assertIs(own, BusClient("http://127.0.0.1:8765", actor="agent", client=own)._client)
+        finally:
+            own.close()
+
+    def test_query_all_rejects_non_advancing_cursor(self):
+        with BusClient("http://127.0.0.1:8765", actor="agent") as client:
+            with patch.object(client, "query", return_value=[{"id": 5}]):
+                with self.assertRaises(BusProtocolError):
+                    client.query_all(after_id=5, page_size=1)
 
 
 if __name__ == "__main__":

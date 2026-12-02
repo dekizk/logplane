@@ -23,6 +23,74 @@ class BusProtocolError(RuntimeError):
     """The bus returned a malformed event stream frame."""
 
 
+# How long a pooled connection may sit idle before it is replaced. The bus
+# closes a connection that has been idle for 5 seconds (uvicorn's keep-alive
+# timeout), which is also the default heartbeat interval: a request sent on a
+# connection the bus is closing at that moment fails, and not every caller
+# retries (a worker reads history once before accepting an assignment, and
+# stops itself if that read fails). Dropping idle connections well before the
+# bus does avoids the race and still reuses a connection within a burst.
+IDLE_CONNECTION_SECONDS = 2.0
+
+
+def pooled_client(headers: Optional[dict] = None) -> httpx.Client:
+    """An HTTP client that never reuses a connection the bus may be closing."""
+    return httpx.Client(
+        headers=headers,
+        timeout=10,
+        limits=httpx.Limits(keepalive_expiry=IDLE_CONNECTION_SECONDS),
+    )
+
+
+def _iter_event_pages(
+    query,
+    *,
+    through_id: int,
+    after_id: int = 0,
+    topics: Optional[list[str]] = None,
+    page_size: int = 1000,
+    error_type: type[Exception] = BusProtocolError,
+) -> Iterator[dict]:
+    """Yield an immutable event prefix in bounded pages, validating every page."""
+    if (
+        type(after_id) is not int
+        or type(through_id) is not int
+        or not 0 <= after_id <= through_id
+    ):
+        raise ValueError("history bounds must be ordered nonnegative integers")
+    if type(page_size) is not int or not 1 <= page_size <= 10000:
+        raise ValueError("page_size must be between 1 and 10000")
+    cursor = after_id
+    while cursor < through_id:
+        page = query(after_id=cursor, topics=topics, limit=page_size)
+        if not isinstance(page, list) or len(page) > page_size:
+            raise error_type("history response is not a bounded event page")
+        if not page:
+            return
+        for event in page:
+            if not isinstance(event, dict):
+                raise error_type("history page contains a non-event")
+            event_id = event.get("id")
+            if type(event_id) is not int or event_id <= cursor:
+                raise error_type("history is not strictly ordered")
+            if event_id > through_id:
+                return
+            if not isinstance(event.get("payload"), dict) or not isinstance(
+                event.get("topic"), str
+            ):
+                raise error_type("history contains a malformed event")
+            if topics and event["topic"] not in topics:
+                raise error_type(
+                    "history contains an event outside the requested topics"
+                )
+            cursor = event_id
+            yield event
+            if cursor == through_id:
+                return
+        if len(page) < page_size:
+            return
+
+
 class BusClient:
     def __init__(
         self,
@@ -31,12 +99,16 @@ class BusClient:
         offset_dir: Path = Path(".offsets"),
         offset_name: Optional[str] = None,
         token: Optional[str] = None,
+        client: Optional[httpx.Client] = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.actor = actor
         token = token if token is not None else os.environ.get("LOGPLANE_TOKEN")
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
-        offset_dir.mkdir(parents=True, exist_ok=True)
+        # A client passed in is the caller's: give it an idle limit below the
+        # bus's keep-alive timeout too (see IDLE_CONNECTION_SECONDS).
+        self._owns_client = client is None
+        self._client = client or pooled_client(self._headers)
         consumer_name = offset_name or actor
         if re.fullmatch(r"[A-Za-z0-9_.-]+", consumer_name) and consumer_name not in {".", ".."}:
             safe_name = consumer_name
@@ -47,8 +119,20 @@ class BusClient:
         self.offset_file = offset_dir / f"{safe_name}.offset"
         self.offset_lock_file = offset_dir / f"{safe_name}.offset.lock"
 
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> "BusClient":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
     def database_identity(self) -> str:
-        response = httpx.get(f"{self.base_url}/health", headers=self._headers, timeout=10)
+        response = self._client.get(
+            f"{self.base_url}/health", headers=self._headers, timeout=10
+        )
         response.raise_for_status()
         body = response.json()
         value = body.get("database_id") if isinstance(body, dict) else None
@@ -79,7 +163,7 @@ class BusClient:
             body["correlation_id"] = correlation_id
         if producer is not None:
             body["producer"] = producer
-        response = httpx.post(
+        response = self._client.post(
             f"{self.base_url}/events", json=body, headers=self._headers, timeout=10
         )
         response.raise_for_status()
@@ -445,7 +529,7 @@ class BusClient:
             params["topics"] = ",".join(topics)
         if correlation_id is not None:
             params["correlation_id"] = correlation_id
-        with httpx.stream(
+        with self._client.stream(
             "GET",
             f"{self.base_url}/events/stream",
             params=params,
@@ -491,7 +575,7 @@ class BusClient:
             params["topics"] = ",".join(topics)
         if correlation_id is not None:
             params["correlation_id"] = correlation_id
-        response = httpx.get(
+        response = self._client.get(
             f"{self.base_url}/events", params=params, headers=self._headers, timeout=10
         )
         response.raise_for_status()
@@ -500,7 +584,7 @@ class BusClient:
     def get_event(self, event_id: int) -> dict:
         if not isinstance(event_id, int) or isinstance(event_id, bool) or event_id <= 0:
             raise ValueError("event_id must be a positive integer")
-        response = httpx.get(
+        response = self._client.get(
             f"{self.base_url}/events/{event_id}",
             headers=self._headers,
             timeout=10,
@@ -527,8 +611,15 @@ class BusClient:
             )
             if not page:
                 return events
+            event_id = page[-1].get("id")
+            if (
+                not isinstance(event_id, int)
+                or isinstance(event_id, bool)
+                or event_id <= cursor
+            ):
+                raise BusProtocolError("events response did not advance its cursor")
             events.extend(page)
-            cursor = page[-1]["id"]
+            cursor = event_id
             if len(page) < page_size:
                 return events
 
@@ -542,35 +633,14 @@ class BusClient:
         that its required terminal event was present; an empty page is EOF, not
         proof that an arbitrary requested event exists.
         """
-        if type(after_id) is not int or type(through_id) is not int or not 0 <= after_id <= through_id:
-            raise ValueError("history bounds must be ordered nonnegative integers")
-        if type(page_size) is not int or not 1 <= page_size <= 10000:
-            raise ValueError("page_size must be between 1 and 10000")
-        cursor = after_id
-        while cursor < through_id:
-            page = self.query(after_id=cursor, topics=topics, limit=page_size)
-            if not isinstance(page, list) or len(page) > page_size:
-                raise BusProtocolError("history response is not a bounded event page")
-            if not page:
-                return
-            for event in page:
-                if not isinstance(event, dict):
-                    raise BusProtocolError("history page contains a non-event")
-                event_id = event.get("id")
-                if type(event_id) is not int or event_id <= cursor:
-                    raise BusProtocolError("history is not strictly ordered")
-                if event_id > through_id:
-                    return
-                if not isinstance(event.get("payload"), dict) or not isinstance(event.get("topic"), str):
-                    raise BusProtocolError("history contains a malformed event")
-                if topics and event["topic"] not in topics:
-                    raise BusProtocolError("history contains an event outside the requested topics")
-                cursor = event_id
-                yield event
-                if cursor == through_id:
-                    return
-            if len(page) < page_size:
-                return
+        return _iter_event_pages(
+            self.query,
+            after_id=after_id,
+            through_id=through_id,
+            topics=topics,
+            page_size=page_size,
+            error_type=BusProtocolError,
+        )
 
     def load_offset(self) -> int:
         try:
@@ -583,6 +653,7 @@ class BusClient:
         if not isinstance(event_id, int) or isinstance(event_id, bool) or event_id < 0:
             raise ValueError("event_id must be a non-negative integer")
 
+        self.offset_file.parent.mkdir(parents=True, exist_ok=True)
         with self.offset_lock_file.open("a+") as lock_file:
             fcntl.flock(lock_file, fcntl.LOCK_EX)
             if event_id <= self.load_offset():

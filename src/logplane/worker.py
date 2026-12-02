@@ -15,7 +15,6 @@ from logplane.executors import (
 
 BUS_URL = os.environ.get("LOGPLANE_URL", "http://127.0.0.1:8765")
 HEARTBEAT_ENV = "LOGPLANE_HEARTBEAT_SECONDS"
-HEARTBEAT_SECONDS = float(os.environ.get(HEARTBEAT_ENV, "5"))
 
 
 def configured_heartbeat_seconds() -> float:
