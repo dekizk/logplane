@@ -117,6 +117,9 @@ class OrderedProjectionCursor:
 # An idle coordinator is woken by the bus's keepalive every 15 seconds, so a
 # longer silence than this means it was not looking, whatever the lease is.
 MIN_OBSERVATION_GAP_SECONDS = 20.0
+# Twice the bus's 15-second keepalive cadence: reconnect if a socket goes silent
+# (e.g. a half-open loopback connection after laptop sleep).
+STREAM_READ_TIMEOUT_SECONDS = 30.0
 
 
 def _lock_path() -> Path:
@@ -127,30 +130,6 @@ LOCK_PATH = _lock_path()
 WORKER_LEASE_SECONDS = float(os.environ.get("LOGPLANE_WORKER_LEASE_SECONDS", "20"))
 _UNSET_POLICY_DEFAULT = object()
 _UNSET_AGENT_POLICY_DEFAULT = object()
-
-
-def _default_workflow_max_active_assignments() -> Optional[int]:
-    raw = os.environ.get("LOGPLANE_DEFAULT_WORKFLOW_MAX_ACTIVE_ASSIGNMENTS")
-    if raw is None or raw.strip().lower() in {"", "none", "null", "unbounded"}:
-        return None
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise SystemExit(
-            "[pm] LOGPLANE_DEFAULT_WORKFLOW_MAX_ACTIVE_ASSIGNMENTS must be "
-            "a positive integer or 'unbounded'"
-        ) from exc
-    if value <= 0:
-        raise SystemExit(
-            "[pm] LOGPLANE_DEFAULT_WORKFLOW_MAX_ACTIVE_ASSIGNMENTS must be "
-            "a positive integer or 'unbounded'"
-        )
-    return value
-
-
-DEFAULT_WORKFLOW_MAX_ACTIVE_ASSIGNMENTS = (
-    _default_workflow_max_active_assignments()
-)
 
 
 def _optional_positive_env(name: str, *, integer: bool) -> Optional[float | int]:
@@ -177,6 +156,16 @@ def _nonnegative_env(name: str, *, integer: bool) -> float | int:
     return value
 
 
+def _default_workflow_max_active_assignments() -> Optional[int]:
+    value = _optional_positive_env(
+        "LOGPLANE_DEFAULT_WORKFLOW_MAX_ACTIVE_ASSIGNMENTS", integer=True
+    )
+    return int(value) if value is not None else None
+
+
+DEFAULT_WORKFLOW_MAX_ACTIVE_ASSIGNMENTS = (
+    _default_workflow_max_active_assignments()
+)
 DEFAULT_AGENT_MAX_ACTIVE_ASSIGNMENTS = _optional_positive_env(
     "LOGPLANE_DEFAULT_AGENT_MAX_ACTIVE_ASSIGNMENTS", integer=True
 )
@@ -214,6 +203,32 @@ if DEFAULT_WORKFLOW_MAX_TOTAL_COST_USD is not None and not (
         "[pm] a finite default cost budget requires a positive reservation "
         "no larger than the budget"
     )
+
+
+@dataclass(frozen=True)
+class PolicyDefaults:
+    """Deployment-configured policy defaults materialized for new workflows/agents."""
+
+    workflow_max_active_assignments: object = _UNSET_POLICY_DEFAULT
+    agent_max_active_assignments: object = _UNSET_AGENT_POLICY_DEFAULT
+    workflow_max_total_tokens: object = _UNSET_POLICY_DEFAULT
+    workflow_max_total_cost_usd: object = _UNSET_POLICY_DEFAULT
+    workflow_max_attempts: object = _UNSET_POLICY_DEFAULT
+    workflow_max_wall_clock_seconds: object = _UNSET_POLICY_DEFAULT
+    workflow_reserve_tokens_per_assignment: object = _UNSET_POLICY_DEFAULT
+    workflow_reserve_cost_usd_per_assignment: object = _UNSET_POLICY_DEFAULT
+
+    def as_kwargs(self) -> dict[str, object]:
+        return {
+            "default_workflow_max_active_assignments": self.workflow_max_active_assignments,
+            "default_agent_max_active_assignments": self.agent_max_active_assignments,
+            "default_workflow_max_total_tokens": self.workflow_max_total_tokens,
+            "default_workflow_max_total_cost_usd": self.workflow_max_total_cost_usd,
+            "default_workflow_max_attempts": self.workflow_max_attempts,
+            "default_workflow_max_wall_clock_seconds": self.workflow_max_wall_clock_seconds,
+            "default_workflow_reserve_tokens_per_assignment": self.workflow_reserve_tokens_per_assignment,
+            "default_workflow_reserve_cost_usd_per_assignment": self.workflow_reserve_cost_usd_per_assignment,
+        }
 
 
 @contextmanager
@@ -287,41 +302,153 @@ def plan_next_emission(
     the coordinator cannot yet tell silence from not having looked; a replaced
     or unregistered worker still expires.
     """
-    for task_id in sorted(state.tasks):
-        task = state.tasks[task_id]
-        if (
-            task.status != "cancellation_requested"
-            or task.cancel_request_event_id is None
-        ):
-            continue
-        return {
-            "topic": "task.cancelled",
-            "payload": {
-                "task_id": task.task_id,
-                "cancel_request_event_id": task.cancel_request_event_id,
-                "reason": task.cancel_reason or "cancellation requested",
-                "last_assignment_id": (
-                    task.assignment_id
-                    if task.assignment_id is not None
-                    else task.last_assignment_id
-                ),
-                "attempts": task.attempt,
-            },
-            "caused_by": task.cancel_request_event_id,
-            "idempotency_key": (
-                f"cancelled:task:{task.task_id}:"
-                f"request:{task.cancel_request_event_id}"
-            ),
-        }
+    # Collect the lowest-task-id candidate for each reconciliation priority in
+    # one sorted scan of the tasks (instead of sorting and rescanning once per
+    # priority). Cancellation has top precedence, so it returns immediately.
+    first_supersede: Optional[TaskRecord] = None
+    first_deadline: Optional[TaskRecord] = None
+    first_pause: Optional[TaskRecord] = None
+    first_resume: Optional[TaskRecord] = None
+    first_expire: Optional[tuple[TaskRecord, str, bool]] = None
+    first_dep_fail: Optional[tuple[TaskRecord, int, int, str]] = None
+    first_fail: Optional[TaskRecord] = None
+    first_decision: Optional[TaskRecord] = None
+    collect_wf_policy = default_workflow_max_active_assignments is not _UNSET_POLICY_DEFAULT
+    workflows_needing_policy: set[str] = set()
+    first_task_by_workflow: dict[str, TaskRecord] = {}
 
     for task_id in sorted(state.tasks):
         task = state.tasks[task_id]
+        status = task.status
         if (
-            task.status != "supersession_requested"
-            or task.supersession_request_event_id is None
-            or task.superseded_by_task_id is None
+            status == "cancellation_requested"
+            and task.cancel_request_event_id is not None
         ):
+            return {
+                "topic": "task.cancelled",
+                "payload": {
+                    "task_id": task.task_id,
+                    "cancel_request_event_id": task.cancel_request_event_id,
+                    "reason": task.cancel_reason or "cancellation requested",
+                    "last_assignment_id": (
+                        task.assignment_id
+                        if task.assignment_id is not None
+                        else task.last_assignment_id
+                    ),
+                    "attempts": task.attempt,
+                },
+                "caused_by": task.cancel_request_event_id,
+                "idempotency_key": (
+                    f"cancelled:task:{task.task_id}:"
+                    f"request:{task.cancel_request_event_id}"
+                ),
+            }
+        if (
+            first_supersede is None
+            and status == "supersession_requested"
+            and task.supersession_request_event_id is not None
+            and task.superseded_by_task_id is not None
+        ):
+            first_supersede = task
+        if (
+            first_deadline is None
+            and status not in TASK_TERMINAL_STATUSES
+            and status not in {"cancellation_requested", "supersession_requested"}
+            and task.deadline_at is not None
+            and now >= task.deadline_at
+        ):
+            first_deadline = task
+        if (
+            first_pause is None
+            and status == "pause_requested"
+            and task.pause_request_event_id is not None
+        ):
+            first_pause = task
+        if (
+            first_resume is None
+            and status == "resume_requested"
+            and task.resume_request_event_id is not None
+        ):
+            first_resume = task
+
+        if collect_wf_policy and task.correlation_id is not None:
+            earliest = first_task_by_workflow.get(task.correlation_id)
+            if earliest is None or (task.created_event_id or task.task_id) < (
+                earliest.created_event_id or earliest.task_id
+            ):
+                first_task_by_workflow[task.correlation_id] = task
+            if (
+                task.ownership_owner == "agent-bus"
+                and status not in TASK_TERMINAL_STATUSES
+            ):
+                control = state.workflow_control(task.correlation_id)
+                if control is None or control.policy_event_id is None:
+                    workflows_needing_policy.add(task.correlation_id)
+
+        if state.workflow_is_paused(task.correlation_id):
             continue
+
+        if (
+            first_expire is None
+            and status in ACTIVE_TASK_STATUSES
+            and task.assignment_id is not None
+        ):
+            worker = state.workers.get(task.assignee or "")
+            # An assignment can be recorded after the process it names has said
+            # it is stopping, has stopped, or has been replaced: the coordinator
+            # chose it before reading that. Such a process takes no new work, so
+            # an attempt like that which never started could never have run, and
+            # is handed back without charge however it then ends. This is decided
+            # here, on the expiry, and not by refusing the assignment in the
+            # reducer: earlier releases recorded such assignments as owned and
+            # charged for them, and that history has to replay as it was written.
+            # An attempt that was deliverable and never started is different: the
+            # worker may have died taking it on, so it is charged like any other.
+            undeliverable = task.assignment_undeliverable and status == "assigned"
+            if task.assignee_stop_requested is not None:
+                # The process holding it said it had stopped, so there is nothing
+                # to wait for and no outage to allow for: hold_lease_expiry does
+                # not apply. Checked first, and from the task: by now the name may
+                # have registered again, which is not the worker being lost.
+                first_expire = (
+                    task,
+                    "worker stopped",
+                    task.assignee_stop_requested or undeliverable,
+                )
+            elif worker is None:
+                first_expire = (task, "worker is no longer registered", undeliverable)
+            elif worker.instance_id != task.worker_instance_id:
+                first_expire = (task, "worker process was replaced", undeliverable)
+            elif now - worker.last_seen > lease_seconds and not hold_lease_expiry:
+                first_expire = (task, "worker lease expired", undeliverable)
+
+        if status == "open":
+            if first_dep_fail is None and task.assignment_id is None:
+                for dependency_task_id in task.depends_on:
+                    dependency = state.tasks[dependency_task_id]
+                    if dependency.status not in DEPENDENCY_TERMINAL_STATUSES:
+                        continue
+                    dependency_event_id = dependency_terminal_event_id(dependency)
+                    if dependency_event_id is None:
+                        continue
+                    first_dep_fail = (
+                        task,
+                        dependency_task_id,
+                        dependency_event_id,
+                        dependency.status,
+                    )
+                    break
+            if (
+                first_fail is None
+                and task.last_failure_event_id is not None
+                and (task.permanent_failure_pending or retry_budget_exhausted(task))
+            ):
+                first_fail = task
+        elif first_decision is None and status == "blocked" and not task.decision_needed:
+            first_decision = task
+
+    if first_supersede is not None:
+        task = first_supersede
         return {
             "topic": "task.superseded",
             "payload": {
@@ -343,15 +470,8 @@ def plan_next_emission(
             ),
         }
 
-    for task_id in sorted(state.tasks):
-        task = state.tasks[task_id]
-        if (
-            task.status in TASK_TERMINAL_STATUSES
-            or task.status == "cancellation_requested"
-            or task.deadline_at is None
-            or now < task.deadline_at
-        ):
-            continue
+    if first_deadline is not None:
+        task = first_deadline
         return {
             "topic": "task.deadline_exceeded",
             "payload": {
@@ -371,10 +491,8 @@ def plan_next_emission(
             ),
         }
 
-    for task_id in sorted(state.tasks):
-        task = state.tasks[task_id]
-        if task.status != "pause_requested" or task.pause_request_event_id is None:
-            continue
+    if first_pause is not None:
+        task = first_pause
         return {
             "topic": "task.paused",
             "payload": {
@@ -395,10 +513,8 @@ def plan_next_emission(
             ),
         }
 
-    for task_id in sorted(state.tasks):
-        task = state.tasks[task_id]
-        if task.status != "resume_requested" or task.resume_request_event_id is None:
-            continue
+    if first_resume is not None:
+        task = first_resume
         return {
             "topic": "task.resumed",
             "payload": {
@@ -449,47 +565,8 @@ def plan_next_emission(
                 ),
             }
 
-    for task_id in sorted(state.tasks):
-        task = state.tasks[task_id]
-        if state.workflow_is_paused(task.correlation_id):
-            continue
-        if task.status not in ACTIVE_TASK_STATUSES or task.assignment_id is None:
-            continue
-        worker = state.workers.get(task.assignee or "")
-        # An assignment can be recorded after the process it names has said
-        # it is stopping, has stopped, or has been replaced: the coordinator
-        # chose it before reading that. Such a process takes no new work, so
-        # an attempt like that which never started could never have run, and
-        # is handed back without charge however it then ends. This is decided
-        # here, on the expiry, and not by refusing the assignment in the
-        # reducer: earlier releases recorded such assignments as owned and
-        # charged for them, and that history has to replay as it was written.
-        # An attempt that was deliverable and never started is different: the
-        # worker may have died taking it on, so it is charged like any other.
-        undeliverable = task.assignment_undeliverable and task.status == "assigned"
-        if task.assignee_stop_requested is not None:
-            # The process holding it said it had stopped, so there is nothing
-            # to wait for and no outage to allow for: hold_lease_expiry does
-            # not apply. Checked first, and from the task: by now the name may
-            # have registered again, which is not the worker being lost.
-            reason = "worker stopped"
-            # Not charged when the worker was asked to stop. A worker that
-            # stopped itself over a failure is a lost worker for everything
-            # it could have been working on.
-            released = task.assignee_stop_requested or undeliverable
-        elif worker is None:
-            reason = "worker is no longer registered"
-            released = undeliverable
-        elif worker.instance_id != task.worker_instance_id:
-            reason = "worker process was replaced"
-            released = undeliverable
-        elif now - worker.last_seen > lease_seconds:
-            if hold_lease_expiry:
-                continue
-            reason = "worker lease expired"
-            released = undeliverable
-        else:
-            continue
+    if first_expire is not None:
+        task, reason, released = first_expire
         return {
             "topic": "task.assignment_expired",
             "payload": {
@@ -504,50 +581,28 @@ def plan_next_emission(
             "idempotency_key": f"expire:{task.assignment_id}",
         }
 
-    for task_id in sorted(state.tasks):
-        task = state.tasks[task_id]
-        if state.workflow_is_paused(task.correlation_id):
-            continue
-        if task.status != "open" or task.assignment_id is not None:
-            continue
-        for dependency_task_id in task.depends_on:
-            dependency = state.tasks[dependency_task_id]
-            if dependency.status not in DEPENDENCY_TERMINAL_STATUSES:
-                continue
-            dependency_event_id = dependency_terminal_event_id(dependency)
-            if dependency_event_id is None:
-                continue
-            return {
-                "topic": "task.dependency_failed",
-                "payload": {
-                    "task_id": task.task_id,
-                    "dependency_task_id": dependency_task_id,
-                    "dependency_event_id": dependency_event_id,
-                    "reason": (
-                        f"dependency task {dependency_task_id} ended in "
-                        f"{dependency.status}"
-                    ),
-                },
-                "caused_by": dependency_event_id,
-                "idempotency_key": (
-                    f"dependency-failed:task:{task.task_id}:"
-                    f"dependency:{dependency_task_id}:event:{dependency_event_id}"
+    if first_dep_fail is not None:
+        task, dependency_task_id, dependency_event_id, dependency_status = first_dep_fail
+        return {
+            "topic": "task.dependency_failed",
+            "payload": {
+                "task_id": task.task_id,
+                "dependency_task_id": dependency_task_id,
+                "dependency_event_id": dependency_event_id,
+                "reason": (
+                    f"dependency task {dependency_task_id} ended in "
+                    f"{dependency_status}"
                 ),
-            }
+            },
+            "caused_by": dependency_event_id,
+            "idempotency_key": (
+                f"dependency-failed:task:{task.task_id}:"
+                f"dependency:{dependency_task_id}:event:{dependency_event_id}"
+            ),
+        }
 
-    for task_id in sorted(state.tasks):
-        task = state.tasks[task_id]
-        if state.workflow_is_paused(task.correlation_id):
-            continue
-        if (
-            task.status != "open"
-            or task.last_failure_event_id is None
-            or not (
-                task.permanent_failure_pending
-                or retry_budget_exhausted(task)
-            )
-        ):
-            continue
+    if first_fail is not None:
+        task = first_fail
         if task.permanent_failure_pending:
             reason_code = task.last_failure_code or "permanent_attempt_failure"
             reason = (
@@ -589,52 +644,27 @@ def plan_next_emission(
             ),
         }
 
-    for task_id in sorted(state.tasks):
-        task = state.tasks[task_id]
-        if state.workflow_is_paused(task.correlation_id):
-            continue
-        if task.status == "blocked" and not task.decision_needed:
-            return {
-                "topic": "decision.needed",
-                "payload": {
-                    "task_id": task.task_id,
-                    "assignment_id": task.assignment_id,
-                    "decision_id": task.decision_id,
-                    "reason": task.block_reason or "worker requires human input",
-                },
-                "caused_by": task.block_event_id,
-                "idempotency_key": f"decision-needed:{task.assignment_id}",
-            }
+    if first_decision is not None:
+        task = first_decision
+        return {
+            "topic": "decision.needed",
+            "payload": {
+                "task_id": task.task_id,
+                "assignment_id": task.assignment_id,
+                "decision_id": task.decision_id,
+                "reason": task.block_reason or "worker requires human input",
+            },
+            "caused_by": task.block_event_id,
+            "idempotency_key": f"decision-needed:{task.assignment_id}",
+        }
 
-    if default_workflow_max_active_assignments is not _UNSET_POLICY_DEFAULT:
-        workflows_needing_policy = set()
-        # Each workflow's first task, found in the same read of the tasks. A
-        # burst of submissions is one new workflow per task, so looking each
-        # one's first task up separately made this pass quadratic.
-        first_task: dict[str, TaskRecord] = {}
-        for task in state.tasks.values():
-            if task.correlation_id is None:
-                continue
-            earliest = first_task.get(task.correlation_id)
-            if earliest is None or (task.created_event_id or task.task_id) < (
-                earliest.created_event_id or earliest.task_id
-            ):
-                first_task[task.correlation_id] = task
-            if (
-                task.ownership_owner != "agent-bus"
-                or task.status in TASK_TERMINAL_STATUSES
-            ):
-                continue
-            control = state.workflow_control(task.correlation_id)
-            if control is not None and control.policy_event_id is not None:
-                continue
-            workflows_needing_policy.add(task.correlation_id)
+    if collect_wf_policy:
         policy_candidates = {
-            correlation_id: first_task[correlation_id]
+            correlation_id: first_task_by_workflow[correlation_id]
             for correlation_id in workflows_needing_policy
         }
         if policy_candidates:
-            correlation_id, first_task = min(
+            correlation_id, earliest_task = min(
                 policy_candidates.items(),
                 key=lambda item: (
                     item[1].created_event_id or item[1].task_id,
@@ -708,11 +738,11 @@ def plan_next_emission(
                         else {}
                     ),
                 },
-                "caused_by": first_task.created_event_id,
+                "caused_by": earliest_task.created_event_id,
                 "correlation_id": correlation_id,
                 "idempotency_key": (
                     f"policy-default:workflow:{correlation_id}:"
-                    f"task:{first_task.task_id}:created:{first_task.created_event_id}"
+                    f"task:{earliest_task.task_id}:created:{earliest_task.created_event_id}"
                 ),
             }
 
@@ -1038,73 +1068,65 @@ def main(snapshot_path: Optional[Path] = None):
     check_legacy_environment()
     with single_pm_lock():
         bus = BusClient(BUS_URL, actor="pm")
-        cursor = initial_cursor(bus, snapshot_path)
-        state = cursor.state
-        print(f"[pm] replayed log up to #{cursor.last_event_id}, then reconciling...", flush=True)
-        # Heartbeats sent while no coordinator was running are not in the log's
-        # recent past; do not read that silence as dead workers.
-        cursor.begin_lease_grace(time.time(), WORKER_LEASE_SECONDS)
+        try:
+            cursor = initial_cursor(bus, snapshot_path)
+            state = cursor.state
+            print(f"[pm] replayed log up to #{cursor.last_event_id}, then reconciling...", flush=True)
+            # Heartbeats sent while no coordinator was running are not in the log's
+            # recent past; do not read that silence as dead workers.
+            cursor.begin_lease_grace(time.time(), WORKER_LEASE_SECONDS)
 
-        policy_defaults = {
-            "default_workflow_max_active_assignments": (
-                DEFAULT_WORKFLOW_MAX_ACTIVE_ASSIGNMENTS
-            ),
-            "default_agent_max_active_assignments": (
-                DEFAULT_AGENT_MAX_ACTIVE_ASSIGNMENTS
-            ),
-            "default_workflow_max_total_tokens": (
-                DEFAULT_WORKFLOW_MAX_TOTAL_TOKENS
-            ),
-            "default_workflow_max_total_cost_usd": (
-                DEFAULT_WORKFLOW_MAX_TOTAL_COST_USD
-            ),
-            "default_workflow_max_attempts": DEFAULT_WORKFLOW_MAX_ATTEMPTS,
-            "default_workflow_max_wall_clock_seconds": (
-                DEFAULT_WORKFLOW_MAX_WALL_CLOCK_SECONDS
-            ),
-            "default_workflow_reserve_tokens_per_assignment": (
-                DEFAULT_WORKFLOW_RESERVE_TOKENS_PER_ASSIGNMENT
-            ),
-            "default_workflow_reserve_cost_usd_per_assignment": (
-                DEFAULT_WORKFLOW_RESERVE_COST_USD_PER_ASSIGNMENT
-            ),
-        }
+            policy_defaults = PolicyDefaults(
+                workflow_max_active_assignments=DEFAULT_WORKFLOW_MAX_ACTIVE_ASSIGNMENTS,
+                agent_max_active_assignments=DEFAULT_AGENT_MAX_ACTIVE_ASSIGNMENTS,
+                workflow_max_total_tokens=DEFAULT_WORKFLOW_MAX_TOTAL_TOKENS,
+                workflow_max_total_cost_usd=DEFAULT_WORKFLOW_MAX_TOTAL_COST_USD,
+                workflow_max_attempts=DEFAULT_WORKFLOW_MAX_ATTEMPTS,
+                workflow_max_wall_clock_seconds=DEFAULT_WORKFLOW_MAX_WALL_CLOCK_SECONDS,
+                workflow_reserve_tokens_per_assignment=DEFAULT_WORKFLOW_RESERVE_TOKENS_PER_ASSIGNMENT,
+                workflow_reserve_cost_usd_per_assignment=DEFAULT_WORKFLOW_RESERVE_COST_USD_PER_ASSIGNMENT,
+            ).as_kwargs()
 
-        # This closes the prototype's crash window: state replay is followed by
-        # deterministic effect reconciliation before waiting for another event.
-        reconcile(
-            state,
-            bus,
-            cursor=cursor,
-            **policy_defaults,
-        )
-
-        def stream_reconnected() -> None:
-            if cursor.reconnected(time.time(), WORKER_LEASE_SECONDS):
-                print(
-                    "[pm] reconnected to the bus; giving workers "
-                    f"{WORKER_LEASE_SECONDS:g}s to be heard from before expiring leases",
-                    flush=True,
-                )
-
-        for event in bus.subscribe(
-            from_id=cursor.last_event_id,
-            topics=list(PM_TOPICS),
-            on_reconnect=stream_reconnected,
-            on_idle=lambda: reconcile(
-                state,
-                bus,
-                cursor=cursor,
-                **policy_defaults,
-            ),
-        ):
-            cursor.consume([event])
+            # This closes the prototype's crash window: state replay is followed by
+            # deterministic effect reconciliation before waiting for another event.
             reconcile(
                 state,
                 bus,
                 cursor=cursor,
                 **policy_defaults,
             )
+
+            def stream_reconnected() -> None:
+                if cursor.reconnected(time.time(), WORKER_LEASE_SECONDS):
+                    print(
+                        "[pm] reconnected to the bus; giving workers "
+                        f"{WORKER_LEASE_SECONDS:g}s to be heard from before expiring leases",
+                        flush=True,
+                    )
+
+            for event in bus.subscribe(
+                from_id=cursor.last_event_id,
+                topics=list(PM_TOPICS),
+                on_reconnect=stream_reconnected,
+                on_idle=lambda: reconcile(
+                    state,
+                    bus,
+                    cursor=cursor,
+                    **policy_defaults,
+                ),
+                stream_timeout=STREAM_READ_TIMEOUT_SECONDS,
+            ):
+                cursor.consume([event])
+                reconcile(
+                    state,
+                    bus,
+                    cursor=cursor,
+                    **policy_defaults,
+                )
+        finally:
+            close = getattr(bus, "close", None)
+            if callable(close):
+                close()
 
 
 if __name__ == "__main__":

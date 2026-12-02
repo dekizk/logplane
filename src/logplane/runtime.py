@@ -380,12 +380,14 @@ class WorkerRuntime:
         try:
             stream = events
             if stream is None:
-                # A half-open SSE read must eventually notice stop_event. An
-                # SSE timeout only reconnects; it does not arm the disconnect
-                # timer, which counts failed writes.
+                # A half-open SSE read must eventually notice stop_event or a
+                # dead socket (e.g. after laptop sleep). The bus sends a
+                # keepalive every 15s on every stream, so 30s of silence means
+                # the connection is gone; an SSE timeout only reconnects and
+                # does not arm the disconnect timer, which counts failed writes.
                 options = (
                     {"stream_timeout": STREAM_READ_TIMEOUT_SECONDS}
-                    if self.disconnect_timeout_seconds is not None and isinstance(self.bus, BusClient)
+                    if isinstance(self.bus, BusClient)
                     else {}
                 )
                 stream = self.bus.subscribe(

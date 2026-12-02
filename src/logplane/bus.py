@@ -5,7 +5,7 @@ Events are immutable SQLite rows. Consumers rebuild state by replaying the log,
 then follow the same ordered stream over SSE. Versioned contracts protect known
 orchestration events while unknown topics remain available to extensions.
 
-Run: python -m uvicorn bus:app --port 8765
+Run: logplane serve (or: python -m uvicorn logplane.bus:app --port 8765)
 """
 
 import asyncio
@@ -215,6 +215,9 @@ def init_db() -> None:
         # events. Unlike ordinary idempotency keys, an external origin is
         # process/actor independent: two misconfigured bridge actor names must
         # not be able to create two orchestration owners for the same work.
+        origin_claims_exist = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='external_origin_claims'"
+        ).fetchone()
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS external_origin_claims (
@@ -225,34 +228,38 @@ def init_db() -> None:
             )
             """
         )
-        for row in conn.execute(
-            """
-            SELECT id, payload FROM events
-            WHERE topic IN ('task.created', 'integration.task_observed')
-            ORDER BY id
-            """
-        ):
-            try:
-                origin = json.loads(row["payload"]).get("external_origin")
-            except (json.JSONDecodeError, TypeError, AttributeError):
-                continue
-            if not isinstance(origin, dict):
-                continue
-            system = origin.get("system")
-            task_ref = origin.get("task_ref")
-            if isinstance(system, str) and isinstance(task_ref, str):
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO external_origin_claims
-                        (system, task_ref, event_id)
-                    VALUES (?, ?, ?)
-                    """,
-                    (system, task_ref, row["id"]),
-                )
+        if origin_claims_exist is None:
+            for row in conn.execute(
+                """
+                SELECT id, payload FROM events
+                WHERE topic IN ('task.created', 'integration.task_observed')
+                ORDER BY id
+                """
+            ):
+                try:
+                    origin = json.loads(row["payload"]).get("external_origin")
+                except (json.JSONDecodeError, TypeError, AttributeError):
+                    continue
+                if not isinstance(origin, dict):
+                    continue
+                system = origin.get("system")
+                task_ref = origin.get("task_ref")
+                if isinstance(system, str) and isinstance(task_ref, str):
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO external_origin_claims
+                            (system, task_ref, event_id)
+                        VALUES (?, ?, ?)
+                        """,
+                        (system, task_ref, row["id"]),
+                    )
         # One immutable task can name at most one direct replacement. This
         # rebuildable uniqueness projection makes that invariant atomic across
         # actors and concurrent publishers; later changes supersede the
         # replacement task rather than branching the old intent.
+        supersession_claims_exist = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_supersession_claims'"
+        ).fetchone()
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS task_supersession_claims (
@@ -261,24 +268,25 @@ def init_db() -> None:
             )
             """
         )
-        for row in conn.execute(
-            "SELECT id, payload FROM events WHERE topic = 'task.created' ORDER BY id"
-        ):
-            try:
-                supersedes_task_id = json.loads(row["payload"]).get(
-                    "supersedes_task_id"
-                )
-            except (json.JSONDecodeError, TypeError, AttributeError):
-                continue
-            if _is_positive_int(supersedes_task_id):
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO task_supersession_claims
-                        (task_id, event_id)
-                    VALUES (?, ?)
-                    """,
-                    (supersedes_task_id, row["id"]),
-                )
+        if supersession_claims_exist is None:
+            for row in conn.execute(
+                "SELECT id, payload FROM events WHERE topic = 'task.created' ORDER BY id"
+            ):
+                try:
+                    supersedes_task_id = json.loads(row["payload"]).get(
+                        "supersedes_task_id"
+                    )
+                except (json.JSONDecodeError, TypeError, AttributeError):
+                    continue
+                if _is_positive_int(supersedes_task_id):
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO task_supersession_claims
+                            (task_id, event_id)
+                        VALUES (?, ?)
+                        """,
+                        (supersedes_task_id, row["id"]),
+                    )
 
 
 def _create_task_identity(conn: sqlite3.Connection) -> None:

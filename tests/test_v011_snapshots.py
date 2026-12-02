@@ -213,7 +213,7 @@ class SnapshotTests(unittest.TestCase):
             def get(url, **kwargs):
                 kwargs.pop("timeout", None)  # TestClient has no real network timeout.
                 return server.get(url, **kwargs)
-            with patch("logplane.client.httpx.get", side_effect=get):
+            with patch.object(remote._client, "get", side_effect=get):
                 cursor = initial_cursor(remote, self.path)
         self.assertEqual(6, cursor.last_event_id)
         self.assertEqual(vars(load_projection(self.path).state), vars(cursor.state))

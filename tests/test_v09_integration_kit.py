@@ -371,7 +371,7 @@ class OnboardingTests(unittest.TestCase):
             config = initialize_local_config(directory)
             stdout = io.StringIO()
             stderr = io.StringIO()
-            with patch("logplane.client.httpx.post", side_effect=httpx.ConnectError("down")):
+            with patch("logplane.client.httpx.Client.post", side_effect=httpx.ConnectError("down")):
                 code = logplane_cli.main(
                     ["submit", "demo", "--config", str(config)],
                     stdout=stdout,

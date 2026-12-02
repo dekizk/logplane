@@ -66,15 +66,15 @@ class FanoutExecutor:
 def run_worker(args) -> int:
     from logplane.runtime import WorkerRuntime
 
-    bus = BusClient(args.url, actor=args.name, offset_dir=Path(args.offsets))
-    runtime = WorkerRuntime(bus, name=args.name, executor=FanoutExecutor(args.work_seconds),
-                            capabilities=[CAPABILITY], capacity=args.capacity,
-                            heartbeat_seconds=args.heartbeat, log=lambda message: None)
-    try:
-        runtime.run()
-    except KeyboardInterrupt:
-        pass
-    return runtime.exit_code
+    with BusClient(args.url, actor=args.name, offset_dir=Path(args.offsets)) as bus:
+        runtime = WorkerRuntime(bus, name=args.name, executor=FanoutExecutor(args.work_seconds),
+                                capabilities=[CAPABILITY], capacity=args.capacity,
+                                heartbeat_seconds=args.heartbeat, log=lambda message: None)
+        try:
+            runtime.run()
+        except KeyboardInterrupt:
+            pass
+        return runtime.exit_code
 
 
 def percentile(values: list[float], fraction: float) -> float:
@@ -127,25 +127,42 @@ def planning_cost(events: list[dict], pool: int, repeats: int = 20) -> dict:
             samples.append((time.perf_counter() - started) * 1000)
         return round(statistics.median(samples), 3)
 
-    def active_after_each_event():
+    def active_and_open_after_each_event():
         active: set = set()
+        open_tasks: set = set()
         for event in events:
+            topic = event["topic"]
             task_id = (event.get("payload") or {}).get("task_id")
-            if event["topic"] == "task.assigned":
+            if topic == "task.created":
+                open_tasks.add(task_id)
+            elif topic == "task.assigned":
+                open_tasks.discard(task_id)
                 active.add(task_id)
-            elif event["topic"] in ENDING_TOPICS:
+            elif topic in ("task.attempt_failed", "task.assignment_expired"):
                 active.discard(task_id)
-            yield len(active)
+                open_tasks.add(task_id)
+            elif topic in ENDING_TOPICS or topic in ("task.dependency_failed", "task.deadline_exceeded", "task.superseded"):
+                active.discard(task_id)
+                open_tasks.discard(task_id)
+            yield len(active), len(open_tasks)
 
-    counts = list(active_after_each_event())
-    if not counts or max(counts) == 0:
+    snapshots = list(active_and_open_after_each_event())
+    if not snapshots or max(busy for busy, _ in snapshots) == 0:
         return {}
-    busiest = counts.index(max(counts))
+    peak_open = max(waiting for _, waiting in snapshots)
+    # Prefer the busiest moment during the real backlog (at least half the peak
+    # open count still waiting); fall back to overall busiest for tiny runs.
+    backlog_indices = [
+        idx for idx, (busy, waiting) in enumerate(snapshots)
+        if busy > 0 and waiting >= peak_open // 2
+    ]
+    candidates = backlog_indices or [idx for idx, (busy, _) in enumerate(snapshots) if busy > 0]
+    busiest = max(candidates, key=lambda idx: (snapshots[idx][0], snapshots[idx][1]))
     state, result = PMState(), {}
     for index, event in enumerate(events):
         apply_event(state, event)
         if index == busiest:
-            result = {"slots_busy": counts[index], "slots": pool,
+            result = {"slots_busy": snapshots[index][0], "slots": pool,
                       "open_tasks": sum(task.status == "open" for task in state.tasks.values()),
                       "busiest_ms": measure(state, event["ts"])}
         elif index > busiest and event["topic"] == "task.completed":
@@ -306,22 +323,45 @@ def main(argv=None) -> int:
                 stdin=subprocess.DEVNULL)
             log.close()
 
+        from logplane.observer import ObserverClient
+
         run_started = time.monotonic()
         deadline = run_started + timeout
         last_report = run_started
-        while True:
-            state = harness.task_state(final_task)["status"]
-            if state != "open" and state not in ("assigned", "started"):
-                break
-            if time.monotonic() >= deadline:
-                raise DemoError(f"the workflow did not finish within {timeout:g}s; "
-                                f"logs are in {harness.logs}")
-            if time.monotonic() - last_report >= 15:
-                last_report = time.monotonic()
-                done = len(harness.events(["task.completed"]))
-                print(f"  {done}/{total} tasks completed after "
-                      f"{last_report - run_started:.0f}s", flush=True)
-            time.sleep(1.0)
+        final_end_topics = (
+            "task.completed", "task.failed", "task.dependency_failed",
+            "task.cancelled", "task.deadline_exceeded", "task.superseded",
+            "task.blocked",
+        )
+        observer = ObserverClient(harness.url)
+        try:
+            cursor = 0
+            completed_count = 0
+            final_done = False
+            while not final_done:
+                for event in observer.query_all(
+                    after_id=cursor,
+                    topics=list(final_end_topics),
+                    correlation_id=submit.workflow,
+                ):
+                    cursor = max(cursor, event["id"])
+                    if event["topic"] == "task.completed":
+                        completed_count += 1
+                    if (event.get("payload") or {}).get("task_id") == final_task:
+                        final_done = True
+                if final_done:
+                    break
+                if time.monotonic() >= deadline:
+                    raise DemoError(f"the workflow did not finish within {timeout:g}s; "
+                                    f"logs are in {harness.logs}")
+                if time.monotonic() - last_report >= 15:
+                    last_report = time.monotonic()
+                    print(f"  {completed_count}/{total} tasks completed after "
+                          f"{last_report - run_started:.0f}s", flush=True)
+                time.sleep(1.0)
+        finally:
+            observer.close()
+            bus.close()
         events = harness.events()
         assignments = [e for e in events if e["topic"] == "task.assigned"]
         completions = [e for e in events if e["topic"] == "task.completed"]

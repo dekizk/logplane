@@ -517,7 +517,7 @@ class PhaseTwoRuntimeTests(RuntimeTestCase):
 
 
 class PhaseTwoClientAndCliTests(unittest.TestCase):
-    @patch("logplane.client.httpx.post")
+    @patch("logplane.client.httpx.Client.post")
     def test_client_helpers_publish_versioned_control_shapes(self, post):
         response = MagicMock()
         response.raise_for_status.return_value = None

@@ -11,12 +11,15 @@ from logplane.projection import (
     DEPENDENCY_TERMINAL_STATUSES,
     TASK_TERMINAL_STATUSES,
     CoordinationProjection,
+    PlanningIndex,
     TaskRecord,
     lease_allowance_exhausted,
     replay_events,
     retry_budget_exhausted,
     retry_grant_used,
 )
+
+_UNSET_CANDIDATE = object()
 
 
 class ProjectionLookupError(LookupError):
@@ -59,6 +62,8 @@ def discovery_view(state, *, kind, now, lease_seconds, limit=50, after_task_id=0
     """Paginate current projected state; pagination does not mutate history."""
     if not 1 <= limit <= 200:
         raise ValueError('listing limit must be between 1 and 200')
+    index = state.planning_index()
+    selected = state.next_assignment_candidate(now, lease_seconds, index=index)
     if kind == 'workflows':
         identities = sorted({task.correlation_id for task in state.tasks.values()
                              if task.correlation_id is not None})
@@ -66,7 +71,14 @@ def discovery_view(state, *, kind, now, lease_seconds, limit=50, after_task_id=0
         for identity in identities:
             if identity <= after_workflow:
                 continue
-            view = workflow_view(state, identity, now=now, lease_seconds=lease_seconds)
+            view = workflow_view(
+                state,
+                identity,
+                now=now,
+                lease_seconds=lease_seconds,
+                index=index,
+                selected_candidate=selected,
+            )
             if status and view['status'] != status:
                 continue
             rows.append({key: view[key] for key in ('correlation_id', 'status', 'task_count', 'status_counts')})
@@ -81,7 +93,14 @@ def discovery_view(state, *, kind, now, lease_seconds, limit=50, after_task_id=0
                   and (kind != 'decisions' or (task.status == 'blocked' and task.decision_needed))]
     rows = []
     for task in candidates[:limit]:
-        view = task_view(state, task.task_id, now=now, lease_seconds=lease_seconds)
+        view = task_view(
+            state,
+            task.task_id,
+            now=now,
+            lease_seconds=lease_seconds,
+            index=index,
+            selected_candidate=selected,
+        )
         row = {key: view[key] for key in ('task_id', 'title', 'correlation_id', 'status', 'effective_status', 'status_event_id')}
         row.update(explanation=view['explanation'], next_action=operator_next_action(task, now=now))
         if kind == 'decisions':
@@ -99,13 +118,14 @@ def worker_views(
     *,
     now: float,
     lease_seconds: float,
+    index: Optional[PlanningIndex] = None,
 ) -> list[dict]:
     """Describe the latest registered process for every worker name."""
     views = []
     for name in sorted(state.workers):
         worker = state.workers[name]
         lease_age = max(0.0, now - worker.last_seen)
-        load = state.worker_load(worker)
+        load = state.worker_load(worker, index)
         policy = state.agent_policy(worker.name)
         effective_capacity = state.agent_limit(worker)
         views.append(
@@ -146,6 +166,8 @@ def explain_task(
     *,
     now: float,
     lease_seconds: float,
+    index: Optional[PlanningIndex] = None,
+    selected_candidate: object = _UNSET_CANDIDATE,
 ) -> dict:
     """Explain the concrete condition currently governing one task."""
     task = _get_task(state, task_id)
@@ -428,7 +450,7 @@ def explain_task(
     if (
         workflow_policy is not None
         and workflow_policy.policy_event_id is not None
-        and state.workflow_limit_reached(task.correlation_id)
+        and state.workflow_limit_reached(task.correlation_id, index)
     ):
         active_tasks = sorted(
             state.workflow_active_tasks(task.correlation_id),
@@ -446,13 +468,13 @@ def explain_task(
             active_task_ids=[item.task_id for item in active_tasks],
         )
 
-    budget_block = state.workflow_budget_block(task.correlation_id, now)
+    budget_block = state.workflow_budget_block(task.correlation_id, now, index)
     if budget_block is not None:
         evidence.append(budget_block.get("policy_event_id"))
-        usage = state.workflow_budget_usage(task.correlation_id)
+        usage = state.workflow_budget_usage(task.correlation_id, index)
         evidence.extend(
             record.assignment_event_id
-            for record in state.workflow_accounting(task.correlation_id)
+            for record in state.workflow_accounting(task.correlation_id, index)
         )
         return _explanation(
             "workflow_budget_limit",
@@ -485,7 +507,9 @@ def explain_task(
             evidence,
             required_capabilities=sorted(task.required_capabilities),
         )
-    available = [worker for worker in capable if not state.agent_limit_reached(worker)]
+    available = [
+        worker for worker in capable if not state.agent_limit_reached(worker, index)
+    ]
     if not available:
         policy_limited = [
             worker
@@ -493,7 +517,7 @@ def explain_task(
             if state.agent_policy(worker.name) is not None
             and state.agent_policy(worker.name).max_active_assignments is not None
             and state.agent_limit(worker) < worker.capacity
-            and state.agent_limit_reached(worker)
+            and state.agent_limit_reached(worker, index)
         ]
         if policy_limited:
             evidence.extend(
@@ -507,7 +531,7 @@ def explain_task(
                 agents=[
                     {
                         "name": worker.name,
-                        "load": state.worker_load(worker),
+                        "load": state.worker_load(worker, index),
                         "limit": state.agent_limit(worker),
                         "policy_event_id": state.agent_policy(
                             worker.name
@@ -546,7 +570,11 @@ def explain_task(
             ],
         )
 
-    selected = state.next_assignment_candidate(now, lease_seconds)
+    selected = (
+        state.next_assignment_candidate(now, lease_seconds, index=index)
+        if selected_candidate is _UNSET_CANDIDATE
+        else selected_candidate
+    )
     if selected is not None and selected[0].task_id != task.task_id:
         preceding = selected[0]
         evidence.append(preceding.created_event_id)
@@ -594,6 +622,8 @@ def task_view(
     *,
     now: float,
     lease_seconds: float,
+    index: Optional[PlanningIndex] = None,
+    selected_candidate: object = _UNSET_CANDIDATE,
 ) -> dict:
     """Build a JSON-safe operational view of one task."""
     task = _get_task(state, task_id)
@@ -602,6 +632,8 @@ def task_view(
         task_id,
         now=now,
         lease_seconds=lease_seconds,
+        index=index,
+        selected_candidate=selected_candidate,
     )
     dependencies = []
     for dependency_task_id in task.depends_on:
@@ -705,6 +737,8 @@ def workflow_view(
     now: float,
     lease_seconds: float,
     telemetry_events: Iterable[dict] = (),
+    index: Optional[PlanningIndex] = None,
+    selected_candidate: object = _UNSET_CANDIDATE,
 ) -> dict:
     """Summarize one correlated DAG plus its separate telemetry stream."""
     tasks = [
@@ -715,8 +749,21 @@ def workflow_view(
     if not tasks:
         raise ProjectionLookupError(f"workflow {correlation_id!r} was not found")
     tasks.sort(key=lambda task: task.task_id)
+    if index is None:
+        index = state.planning_index()
+    if selected_candidate is _UNSET_CANDIDATE:
+        selected_candidate = state.next_assignment_candidate(
+            now, lease_seconds, index=index
+        )
     views = [
-        task_view(state, task.task_id, now=now, lease_seconds=lease_seconds)
+        task_view(
+            state,
+            task.task_id,
+            now=now,
+            lease_seconds=lease_seconds,
+            index=index,
+            selected_candidate=selected_candidate,
+        )
         for task in tasks
     ]
     counts = Counter(task.status for task in tasks)
@@ -791,8 +838,8 @@ def workflow_view(
             "policy_event_id": (
                 control.policy_event_id if control is not None else None
             ),
-            **state.workflow_budget_usage(correlation_id),
-            "blocked": state.workflow_budget_block(correlation_id, now),
+            **state.workflow_budget_usage(correlation_id, index),
+            "blocked": state.workflow_budget_block(correlation_id, now, index),
         },
         "telemetry": summarize_telemetry(relevant_telemetry),
         "event_ids": sorted(
@@ -813,7 +860,7 @@ def workflow_view(
             }
             | {
                 usage[0]
-                for record in state.workflow_accounting(correlation_id)
+                for record in state.workflow_accounting(correlation_id, index)
                 for usage in record.usage.values()
             }
         ),

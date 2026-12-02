@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import tempfile
 import time
 from pathlib import Path
 from typing import Mapping, Optional, TextIO
@@ -56,10 +55,7 @@ def gate_from_environment(environment: Mapping[str, str], *, bus_factory=None) -
         from logplane.client import BusClient
 
         def bus_factory(url: str, actor: str):
-            # The hook runs in the agent's working directory; keep the
-            # client's offset directory out of it.
-            offsets = Path(tempfile.gettempdir()) / "logplane-gate-offsets"
-            return BusClient(url, actor=actor, offset_dir=offsets)
+            return BusClient(url, actor=actor)
     return ApprovalGate(
         bus_factory(values["URL"], values["ACTOR"]),
         task_id=int(values["TASK_ID"]),
