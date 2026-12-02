@@ -331,6 +331,12 @@ If the announcements cannot be delivered, or the worker is killed outright
 (`SIGKILL`, a crash, a power cut), nothing is announced and the lease rules
 above apply as before.
 
+Workers and the coordinator notice a dead connection to the bus by its
+silence. The bus sends something on every event stream at least every 15
+seconds, so a stream that has been silent for 30 is reconnected and resumed
+from the last event read. A socket left open across a laptop's sleep is the
+usual cause.
+
 The coordinator also avoids expiring leases it cannot judge. Old heartbeats
 mean it was not watching, not that workers died, in three cases: when it
 starts, when its event stream reconnects after any break, and when it has not
