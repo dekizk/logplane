@@ -75,6 +75,17 @@ every task that did not finish, and why.
   ```
 
   See [the fan-out trial](#the-fan-out-trial).
+- **Overnight soak**, before trusting a new release with a night of real
+  work. The same script with slow stand-in tasks keeps every slot busy for
+  about eight hours, at no cost:
+
+  ```sh
+  caffeinate -i python -u scripts/fanout_trial.py --tasks 1000 --join-size 50 \
+    --workers 4 --capacity 1 --work-seconds 112 --timeout 36000 --output DIR
+  ```
+
+  Keep the lid open and the charger in, and leave the checkout alone while it
+  runs. `benchmarks/PLANNING_RESULTS.md` has the last result.
 - **Outage**: close the laptop lid, and restart the bus, in the middle of a
   run. No task should fail.
 - **Crash and freeze** (**paid**): the interruption trial in
