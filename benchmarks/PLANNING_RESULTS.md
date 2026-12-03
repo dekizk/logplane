@@ -118,3 +118,43 @@ It is therefore the cost of a pass over 1,022 recorded tasks, most of them
 finished, not over a 1,000-task backlog. The planner reads every recorded
 task once per pass either way, and the figure is close to the 2.1 ms measured
 above at 1,000 open tasks, on a different machine.
+
+## Overnight soak on real hardware, 2026-12-02
+
+The same trial stretched over a night, on a MacBook Pro (macOS 26.2, Python
+3.13.7) at v0.15.1 (`9f532e3`): 1,022 tasks of 112 s each on 4 stand-in
+workers with one slot each, which keeps every slot busy for eight hours.
+
+```sh
+caffeinate -i python -u scripts/fanout_trial.py --tasks 1000 --join-size 50 \
+  --workers 4 --capacity 1 --work-seconds 112 --timeout 36000 --output DIR
+```
+
+Result: **passed all five checks** after 28,804 s (8.0 hours) and 27,021
+events.
+
+| Measure | Value |
+|---|---|
+| Submitting 1,022 tasks | 3.5 s (about 291 a second) |
+| Completion to next assignment | median 14 ms, p95 35 ms, max 106 ms |
+| Assignment to the worker starting it | median 22 ms, max 176 ms |
+| One planning pass with 1,017 tasks open | 0.89 ms with every slot busy, 4.0 ms after the next completion |
+| Heartbeats | 22,924, 5,731 from each worker, longest gap 5.15 s |
+| Requests to the bus | 59,457, every one answered 200 |
+| Event-stream connections | 5: one per worker and one for the coordinator, none reconnected |
+
+What it shows:
+
+- **The core holds for a night.** No lease expired, no task ran twice, and no
+  heartbeat, write or stream failed in eight hours.
+- **Reused connections hold up at the heartbeat interval.** Every worker sent
+  a heartbeat every 5 seconds over a pooled connection, the same interval at
+  which the bus closes an idle one, and none was lost (see v0.15.1 in the
+  release notes). Submission was also five times as fast as in the run above,
+  which opened a connection per request.
+- **The planning figures are for a real backlog this time:** the pass was
+  sampled with 1,017 tasks still open, and agrees with the isolated benchmark.
+
+What it does not show: memory use was not recorded, the laptop was kept awake
+throughout, and the workers were stand-ins. A night of real agents under
+standing approval rules is a separate trial.
