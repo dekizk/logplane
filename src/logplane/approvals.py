@@ -31,6 +31,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import math
 import re
 import shlex
 import time
@@ -40,6 +41,8 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 
 import httpx
 
+from logplane.client import BusProtocolError
+from logplane.event_validation import IdempotencyConflict
 from logplane.limits import MAX_APPROVAL_SUMMARY_CHARS
 from logplane.topics import APPROVAL_TOPICS
 
@@ -47,6 +50,10 @@ ALLOW = "allow"
 DENY = "deny"
 DEFAULT_WAIT_SECONDS = 3600.0
 DEFAULT_POLL_SECONDS = 1.0
+
+# Standalone hooks cannot see the worker's stop flag. Pause and cancellation
+# requests fence the current attempt immediately, before the PM acknowledges.
+_STOP_TOPICS = ("task.cancel_requested", "task.pause_requested", "workflow.pause_requested")
 
 _SHELL_TOOLS = frozenset({"Bash"})
 _SHELL_CONTROL = re.compile(r"[;&|`<>\n\r]|\$\(|\$\{")
@@ -233,6 +240,27 @@ def latest_rules(
     return latest
 
 
+def approval_deadline(requested_at: float, payload: Mapping[str, Any]) -> Optional[float]:
+    """The bus timestamp starts the wait. Pre-v0.16 requests had no stored limit."""
+    wait = payload.get("wait_seconds")
+    return requested_at + wait if wait is not None else None
+
+
+def _matches_request(request: Mapping[str, Any], event: Mapping[str, Any]) -> bool:
+    payload = event.get("payload")
+    if (event.get("caused_by") != request["id"] or not isinstance(payload, dict)
+            or any(payload.get(key) != request["payload"][key]
+                   for key in ("task_id", "assignment_id", "approval_id"))):
+        return False
+    if event.get("topic") == "approval.expired":
+        return event.get("actor") == request["actor"]
+    deadline = approval_deadline(request["ts"], request["payload"])
+    return (event.get("topic") == "approval.resolved"
+            and event.get("actor") != request["actor"]
+            and payload.get("decision") in (ALLOW, DENY)
+            and (deadline is None or event["ts"] < deadline))
+
+
 def approvals_view(
     events: Iterable[Mapping[str, Any]],
     *,
@@ -246,11 +274,13 @@ def approvals_view(
     reported as ``expired`` instead of ``pending``.
     """
     rows: dict[int, dict] = {}
+    requests: dict[int, Mapping[str, Any]] = {}
     for event in events:
         payload = event.get("payload")
         if not isinstance(payload, dict):
             continue
         if event.get("topic") == "approval.requested":
+            requests[event["id"]] = event
             rows[event["id"]] = {
                 "request_event_id": event["id"],
                 "task_id": payload.get("task_id"),
@@ -263,14 +293,18 @@ def approvals_view(
                 "requested_at": event.get("ts"),
                 "status": "pending",
             }
-        elif event.get("topic") == "approval.resolved":
-            row = rows.get(event.get("caused_by"))
-            if (
-                row is None
-                or row["status"] != "pending"
-                or event.get("actor") == row["agent"]
-                or payload.get("decision") not in (ALLOW, DENY)
-            ):
+            deadline = approval_deadline(event["ts"], payload)
+            if deadline is not None:
+                rows[event["id"]]["expires_at"] = deadline
+        elif event.get("topic") in ("approval.resolved", "approval.expired"):
+            request_id = event.get("caused_by")
+            if not isinstance(request_id, int) or request_id not in rows:
+                continue
+            row = rows[request_id]
+            if row["status"] != "pending" or not _matches_request(requests[request_id], event):
+                continue
+            if event["topic"] == "approval.expired":
+                row.update(status="expired", reason=payload["reason"])
                 continue
             row.update(
                 status="allowed" if payload["decision"] == ALLOW else "denied",
@@ -282,10 +316,8 @@ def approvals_view(
     result = []
     for row in sorted(rows.values(), key=lambda item: item["request_event_id"]):
         if row["status"] == "pending":
-            if (
-                active_assignments is not None
-                and row["assignment_id"] not in active_assignments
-            ):
+            if ((active_assignments is not None and row["assignment_id"] not in active_assignments)
+                    or (now is not None and "expires_at" in row and now >= row["expires_at"])):
                 row["status"] = "expired"
             elif now is not None and isinstance(row["requested_at"], (int, float)):
                 row["waiting_seconds"] = max(0.0, round(now - row["requested_at"], 1))
@@ -316,8 +348,8 @@ class ApprovalGate:
         sleep: Callable[[float], None] = time.sleep,
         should_stop: Optional[Callable[[], bool]] = None,
     ):
-        if wait_seconds <= 0 or poll_seconds <= 0:
-            raise ValueError("wait_seconds and poll_seconds must be positive")
+        if not all(math.isfinite(n) and n > 0 for n in (wait_seconds, poll_seconds)):
+            raise ValueError("wait_seconds and poll_seconds must be finite and positive")
         self.bus = bus
         self.task_id = task_id
         self.assignment_id = assignment_id
@@ -347,12 +379,15 @@ class ApprovalGate:
             return ApprovalResult(DENY, "the tool call has no tool name", "error")
         try:
             return self._check(tool_name.strip(), tool_input, call_id)
-        except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+        except (httpx.HTTPError, BusProtocolError, ValueError, TypeError, KeyError) as exc:
             return ApprovalResult(
                 DENY, f"approval could not be obtained ({type(exc).__name__})", "error"
             )
 
     def _check(self, tool_name: str, tool_input: object, call_id: Optional[str]) -> ApprovalResult:
+        deadline = self._clock() + self.wait_seconds
+        if self._stopped():
+            return ApprovalResult(DENY, "the attempt was stopped", "error")
         summary = summarize_tool_input(tool_name, tool_input)
         call = {
             "task_id": self.task_id,
@@ -363,25 +398,70 @@ class ApprovalGate:
             "summary": _truncate(summary),
             "input_digest": input_digest(tool_input),
         }
+        event = self._recorded_call(call) if call_id else None
+        if event is None:
+            try:
+                event = self._open_call(call, summary)
+            except (IdempotencyConflict, httpx.HTTPStatusError) as exc:
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code != 409:
+                    raise
+                # Another hook claimed this ID between lookup and publication.
+                # Follow it only after verifying the original tool and input.
+                event = self._recorded_call(call)
+                if event is None:
+                    raise
+        if event["topic"] == "approval.requested":
+            return self._wait(event, deadline)
+        controls = self.bus.query_all(
+            after_id=self.assignment_event_id, topics=list(_STOP_TOPICS),
+            correlation_id=self.correlation_id,
+        )
+        if self._stopped(controls):
+            return ApprovalResult(DENY, "the attempt was stopped", "error")
+        if self._clock() >= deadline:
+            return ApprovalResult(DENY, "the approval check timed out", "timeout")
+        payload = event["payload"]
+        decision = payload["decision"]
+        return ApprovalResult(
+            decision, f"standing {decision} rule {payload['rule']!r} "
+            f"(rules event #{payload['rules_event_id']})", "rule", event["id"])
+
+    def _recorded_call(self, call: dict) -> Optional[dict]:
+        # Old gates used separate keys for rules and requests. Follow the
+        # first path in log order, even if a request is still unanswered.
+        events = self.bus.query_all(
+            after_id=self.assignment_event_id, correlation_id=self.correlation_id,
+            topics=["approval.requested", "approval.rule_applied"],
+        )
+        for event in events:
+            payload = event["payload"]
+            if payload.get("approval_id") != call["approval_id"]:
+                continue
+            if event["actor"] != self.bus.actor or any(
+                payload.get(key) != value for key, value in call.items()
+            ):
+                raise ValueError("tool call identity changed")
+            return event
+        return None
+
+    def _open_call(self, call: dict, summary: str) -> dict:
         rules = self._rules()
-        matched = evaluate_rules(rules, tool_name, summary)
+        matched = evaluate_rules(rules, call["tool_name"], summary)
+        # Both paths claim one key, including when two hooks race a rule change.
+        key = f"approval:{call['approval_id']}"
         if matched is not None and rules is not None:
             decision, rule = matched
-            event = self.bus.publish(
+            return self.bus.publish(
                 "approval.rule_applied",
                 {**call, "decision": decision, "rules_event_id": rules.event_id,
                  "rule": rule.text()},
-                caused_by=rules.event_id,
-                idempotency_key=f"approval-rule:{call['approval_id']}",
+                caused_by=rules.event_id, idempotency_key=key,
             )
-            return ApprovalResult(
-                decision, f"standing {decision} rule {rule.text()!r} "
-                f"(rules event #{rules.event_id})", "rule", event.get("id"))
-        request = self.bus.publish(
-            "approval.requested", call, caused_by=self.assignment_event_id,
-            idempotency_key=f"approval:{call['approval_id']}",
+        return self.bus.publish(
+            "approval.requested", {**call, "wait_seconds": self.wait_seconds},
+            caused_by=self.assignment_event_id,
+            idempotency_key=key,
         )
-        return self._wait(request, call["approval_id"])
 
     def _rules(self) -> Optional[ApprovalRules]:
         if self.correlation_id is None:
@@ -391,41 +471,78 @@ class ApprovalGate:
         )
         return latest_rules(events, exclude_actor=self.bus.actor)
 
-    def _wait(self, request: Mapping[str, Any], approval_id: str) -> ApprovalResult:
+    def _stopped(self, events: Iterable[dict] = ()) -> bool:
+        if self._should_stop is not None and self._should_stop():
+            return True
+        for event in events:
+            if event["topic"] not in _STOP_TOPICS:
+                continue
+            if event["topic"] == "workflow.pause_requested":
+                if self.correlation_id is not None and event.get("correlation_id") == self.correlation_id:
+                    return True
+            elif event["payload"].get("task_id") == self.task_id:
+                return True
+        return False
+
+    @staticmethod
+    def _expired_result(request_id: int, reason: str) -> ApprovalResult:
+        if reason == "timeout":
+            return ApprovalResult(DENY, f"approval request #{request_id} timed out",
+                                  "timeout", request_id)
+        return ApprovalResult(DENY, "the attempt was stopped while waiting", "error", request_id)
+
+    def _expire(self, request: dict, reason: str) -> ApprovalResult:
+        # A simultaneous answer may already have won the append, or the bus
+        # may be down. Neither can turn a local stop/timeout into permission.
         request_id = request["id"]
-        cursor = request_id
-        deadline = self._clock() + self.wait_seconds
+        try:
+            self.bus.publish(
+                "approval.expired",
+                {"task_id": self.task_id, "assignment_id": self.assignment_id,
+                 "approval_id": request["payload"]["approval_id"], "reason": reason},
+                caused_by=request_id, idempotency_key=f"approval-expired:{request_id}",
+            )
+        except (httpx.HTTPError, ValueError):
+            pass
+        return self._expired_result(request_id, reason)
+
+    def _wait(self, request: dict, deadline: float) -> ApprovalResult:
+        request_id = request["id"]
+        cursor = self.assignment_event_id
+        expires_at = approval_deadline(request["ts"], request["payload"])
+        if expires_at is not None:
+            # A repeated check cannot start a fresh wait for the same call.
+            deadline = min(deadline, self._clock() + (expires_at - time.time()))
         while True:
-            events = self.bus.query(
-                after_id=cursor, topics=["approval.resolved"],
+            if self._stopped():
+                return self._expire(request, "stopped")
+            if self._clock() >= deadline:
+                return self._expire(request, "timeout")
+            events = self.bus.query_all(
+                after_id=cursor, topics=["approval.resolved", "approval.expired", *_STOP_TOPICS],
                 correlation_id=request.get("correlation_id"),
             )
-            for event in events:
-                cursor = max(cursor, event["id"])
-                payload = event.get("payload")
-                if (
-                    event.get("caused_by") != request_id
-                    or not isinstance(payload, dict)
-                    or payload.get("approval_id") != approval_id
-                    or event.get("actor") == self.bus.actor
-                    or payload.get("decision") not in (ALLOW, DENY)
-                ):
-                    continue
+            answer = next((event for event in events if _matches_request(request, event)), None)
+            # Polling can block. A stop or deadline during the read wins.
+            if self._stopped(events):
+                return self._expire(request, "stopped")
+            remaining = deadline - self._clock()
+            if remaining <= 0 or (expires_at is not None and time.time() >= expires_at):
+                return self._expire(request, "timeout")
+            if answer is not None:
+                payload = answer["payload"]
+                if answer["topic"] == "approval.expired":
+                    return self._expired_result(request_id, payload["reason"])
                 reason = payload.get("reason")
                 detail = f": {reason}" if isinstance(reason, str) and reason.strip() else ""
                 verdict = "approved" if payload["decision"] == ALLOW else "denied"
                 return ApprovalResult(
                     payload["decision"],
-                    f"{verdict} by {event.get('actor')} (event #{event['id']}){detail}",
-                    "human", event["id"])
-            if self._should_stop is not None and self._should_stop():
-                return ApprovalResult(DENY, "the attempt was stopped while waiting", "error",
-                                      request_id)
-            if self._clock() >= deadline:
-                return ApprovalResult(
-                    DENY, f"nobody answered approval request #{request_id} within "
-                    f"{self.wait_seconds:g} seconds", "timeout", request_id)
-            self._sleep(self.poll_seconds)
+                    f"{verdict} by {answer.get('actor')} (event #{answer['id']}){detail}",
+                    "human", answer["id"])
+            if events:
+                cursor = events[-1]["id"]
+            self._sleep(min(self.poll_seconds, remaining))
 
 
 def _truncate(summary: str) -> str:

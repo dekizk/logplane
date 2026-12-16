@@ -35,6 +35,10 @@ class EventValidationError(ValueError):
     """A known event does not satisfy its versioned contract."""
 
 
+class IdempotencyConflict(ValueError):
+    """An idempotency key was reused for a different logical request."""
+
+
 def _is_positive_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
@@ -1038,9 +1042,11 @@ def _approval_call(event: _Event) -> None:
 
 
 def _approval_requested(event: _Event) -> None:
-    if set(event.payload) != _APPROVAL_CALL_FIELDS:
+    if set(event.payload) - {"wait_seconds"} != _APPROVAL_CALL_FIELDS:
         raise EventValidationError("approval.requested has an invalid payload shape")
     _approval_call(event)
+    if "wait_seconds" in event.payload and not _is_positive_number(event.payload["wait_seconds"]):
+        raise EventValidationError("payload.wait_seconds must be a positive finite number")
 
 
 def _approval_rule_applied(event: _Event) -> None:
@@ -1056,6 +1062,18 @@ def _approval_rule_applied(event: _Event) -> None:
             "approval.rule_applied must be caused by its rules event"
         )
     _require_bounded_string(payload, "rule", MAX_APPROVAL_PATTERN_CHARS * 2 + 8)
+
+
+def _approval_expired(event: _Event) -> None:
+    payload = event.payload
+    if set(payload) != {"task_id", "assignment_id", "approval_id", "reason"}:
+        raise EventValidationError("approval.expired has an invalid payload shape")
+    for field in ("assignment_id", "approval_id"):
+        _require_bounded_string(payload, field, MAX_APPROVAL_NAME_CHARS * 2)
+    if payload["reason"] not in ("timeout", "stopped"):
+        raise EventValidationError("payload.reason must be timeout or stopped")
+    if event.actor == "pm" or event.caused_by is None:
+        raise EventValidationError("approval.expired requires a worker and caused_by")
 
 
 def _approval_resolved(event: _Event) -> None:
@@ -1161,4 +1179,5 @@ _TASK_VALIDATORS: dict[str, Validator] = {
     "approval.requested": _approval_requested,
     "approval.rule_applied": _approval_rule_applied,
     "approval.resolved": _approval_resolved,
+    "approval.expired": _approval_expired,
 }

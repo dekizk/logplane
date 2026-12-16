@@ -279,16 +279,20 @@ class ExistingAgent:
 
 `check` blocks until a standing rule or a human settles the call, and returns a
 denial instead of raising when the bus is unreachable or nobody answers in
-time. Pass the agent's own tool-call id as `call_id` when it has one, so a
-repeated check of the same call is idempotent.
+time. Pass the agent's own tool-call ID as `call_id` when it has one. Within
+an assignment, retries follow the original rule or human request, even after
+a rule change. Reusing the ID for a different tool or input is denied.
+Retrying a pending request does not restart its wait. For in-process adapters
+pass `should_stop=stop_event.is_set` to the gate so local cancellation wins
+even when an answer arrives in the same poll.
 
 Agents that run as a separate program use a hook instead.
 `logplane gate claude-hook` is a Claude Code `PreToolUse` command hook: the
 worker passes the attempt in `LOGPLANE_GATE_*` variables
 (`logplane.gate.gate_environment`), and the hook prints the permission decision.
 The [Claude Code example](../examples/claude_code/README.md) wires it up behind
-`--gated-tools`. `ApprovalGate` and the hook are new in this release and are
-not yet part of the stable `logplane` import surface.
+`--gated-tools`. `ApprovalGate` and the hook are not yet part of the stable
+`logplane` import surface.
 
 ## Telemetry and artifacts
 

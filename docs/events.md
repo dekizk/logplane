@@ -154,10 +154,17 @@ changes task state or ownership.
 
 | Topic | Emitted by | Purpose |
 |---|---|---|
-| `approval.requested` | worker | Asks a human before one tool call of the worker's current attempt |
+| `approval.requested` | worker | Asks a human before one tool call; the gate records its `wait_seconds` |
 | `approval.resolved` | human | Allows or denies one request; never the requesting worker, at most once |
+| `approval.expired` | requesting worker | Closes an unanswered request on `timeout` or when `stopped` |
 | `approval.rule_applied` | worker | Records that a standing rule settled a call, and which rule |
 | `approval.rules_set` | human | Replaces one workflow's standing allow and deny rules |
+
+Both a resolution and an expiry reference the original request via `caused_by`.
+Only one can be recorded. A new answer must be timestamped **before** the
+request's `ts + wait_seconds`, even if no hook remains to publish the expiry.
+Requests without `wait_seconds` (including v0.15.x history) have no inferred
+timeout. Upgrade the bus before workers that publish the new request field.
 
 Telemetry topics are also validated and deliberately excluded from PM replay:
 

@@ -115,8 +115,8 @@ Each fix should include a regression that fails on the previous behavior.
 - [x] Recover a decision request, terminal failure, or dependency failure when
   a task pause wins the race with publication. Verify repeated pauses, replay,
   snapshot restart, and duplicate delivery.
-- [ ] Preserve a settled tool approval or denial when standing rules change.
-- [ ] Enforce approval timeouts and cancellation, including what the CLI lists
+- [x] Preserve a settled tool approval or denial when standing rules change.
+- [x] Enforce approval timeouts and cancellation, including what the CLI lists
   as pending.
 - [ ] Stop offering capacity held by a cancelled executor that has not exited.
 - [ ] Prevent interruptions between model telemetry and usage accounting from

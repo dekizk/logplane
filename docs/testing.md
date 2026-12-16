@@ -110,7 +110,7 @@ the repository:
 | The gate hook ran | The first task produced approval events |
 | An allow rule settles a call | `git status` ran with no request |
 | A slow answer does not end the attempt | One request is approved only after more than `--timeout` seconds; the same attempt carries on |
-| An unanswered call is denied | `git add` is never answered; the gate denies it after `--approval-wait` seconds |
+| An unanswered call is denied | `git add` is never answered; the gate records `approval.expired` for that request before the attempt blocks |
 | A denied call never runs | The file it would have staged is still untracked |
 | An expired request cannot be answered | `logplane approve` on that request, after the attempt ended, exits with status 4 and records nothing |
 | Human approvals continue the same attempt | Each exact Write, `git add` and `git commit` has its own human answer before the next call; the commit lands |

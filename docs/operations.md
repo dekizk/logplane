@@ -193,11 +193,15 @@ logplane approvals --all --workflow CORRELATION_ID   # include answered and expi
 ```
 
 `REQUEST_EVENT_ID` is the `approval.requested` event shown by `approvals`. A
-request is answered at most once. A request whose attempt has since ended is
-listed as `expired`; answering it reaches nobody.
+request is answered at most once. `approvals --all` shows an unanswered
+request as `expired` when its wait runs out, the gate stops waiting, or its
+attempt ends. A timed-out call can expire while its task is still running.
+An answer records the operator's decision, not proof the tool ran: the gate
+denies execution if stopped or if the answer reaches it too late.
 
-Standing rules settle routine calls without you. They belong to one workflow,
-and each change replaces that workflow's whole rule set:
+Standing rules settle routine calls without you. They belong to one workflow.
+Each change replaces the rule set for **new** calls. It cannot settle a
+pending human request or change an earlier decision:
 
 ```sh
 logplane approval-rules CORRELATION_ID                # show the current rules
@@ -232,8 +236,9 @@ What to know before relying on it:
 - **Unanswered means denied.** The gate denies when nobody answers within its
   wait, when the bus is unreachable, or when it cannot read the call. The wait
   is set by the worker (`--approval-wait` on the Claude Code worker).
-- **Expired requests cannot be answered.** `approve` and `deny` refuse a
-  request whose attempt has already ended, and record nothing.
+- **Expired requests cannot be answered.** `approve` and `deny` exit with
+  status 4 and record nothing. Retrying an identical, previously accepted
+  answer still returns the original receipt.
 - **An agent's own name cannot approve.** The bus refuses an approval, or a
   `logplane decide` answer, recorded under the requesting worker's actor, and
   ignores rules that worker set. Actor names are still self-reported

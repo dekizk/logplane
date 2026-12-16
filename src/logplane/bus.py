@@ -31,6 +31,7 @@ from logplane.event_validation import (
     CURRENT_SCHEMA_VERSION,
     MAX_CORRELATION_ID_LENGTH,
     EventValidationError,
+    IdempotencyConflict,
     _is_nonnegative_int,
     _is_nonnegative_number,
     _is_positive_int,
@@ -38,6 +39,7 @@ from logplane.event_validation import (
     validate_event,
 )
 
+from logplane.approvals import approval_deadline
 from logplane.legacy import check_legacy_environment
 from logplane.scheduling import DEFAULT_TASK_PRIORITY
 from logplane.version import VERSION
@@ -108,10 +110,6 @@ async def require_token(request: Request) -> None:
     expected = f"Bearer {API_TOKEN}".encode("utf-8")
     if not secrets.compare_digest(supplied, expected):
         raise HTTPException(status_code=401, detail="invalid or missing bearer token")
-
-class IdempotencyConflict(ValueError):
-    """An idempotency key was reused for a different logical request."""
-
 
 def _validate_query_correlation_id(correlation_id: Optional[str]) -> None:
     try:
@@ -577,6 +575,7 @@ def _check_approval_references(
     actor: str,
     caused_by: Optional[int],
     payload: dict,
+    timestamp: float,
 ) -> None:
     """Checks on approvals and decisions that need stored history.
 
@@ -616,31 +615,39 @@ def _check_approval_references(
                 "approval rules belong to a different workflow"
             )
         return
-    if topic == "approval.resolved":
+    if topic in {"approval.resolved", "approval.expired"}:
         request = conn.execute("SELECT * FROM events WHERE id = ?", (caused_by,)).fetchone()
         if request is None or request["topic"] != "approval.requested":
             raise EventValidationError(
-                "approval.resolved must be caused by an approval.requested event"
+                f"{topic} must be caused by an approval.requested event"
             )
         requested = json.loads(request["payload"])
         for field in ("task_id", "assignment_id", "approval_id"):
             if requested.get(field) != payload.get(field):
                 raise EventValidationError(
-                    f"approval.resolved {field} conflicts with the request"
+                    f"{topic} {field} conflicts with the request"
                 )
-        if request["actor"] == actor:
+        if topic == "approval.expired" and request["actor"] != actor:
+            raise EventValidationError("only the requesting worker can expire an approval")
+        if topic == "approval.resolved" and request["actor"] == actor:
             raise EventValidationError(
                 "an approval cannot be resolved by the agent that requested it"
             )
         existing = conn.execute(
-            "SELECT id FROM events WHERE topic = 'approval.resolved' AND caused_by = ?",
+            "SELECT id, topic FROM events WHERE caused_by = ? "
+            "AND topic IN ('approval.resolved', 'approval.expired') ORDER BY id LIMIT 1",
             (caused_by,),
         ).fetchone()
         if existing is not None:
+            if existing["topic"] == "approval.expired":
+                raise EventValidationError(f"approval request #{caused_by} has expired")
             raise EventValidationError(
                 f"approval request #{caused_by} was already resolved at event "
                 f"#{existing['id']}"
             )
+        deadline = approval_deadline(request["ts"], requested)
+        if topic == "approval.resolved" and deadline is not None and timestamp >= deadline:
+            raise EventValidationError(f"approval request #{caused_by} has expired")
 
 
 def _assert_idempotent_match(
@@ -788,13 +795,6 @@ def append_event(
             payload=requested_payload,
             producer=producer,
         )
-        _check_approval_references(
-            conn,
-            topic=topic,
-            actor=actor,
-            caused_by=caused_by,
-            payload=requested_payload,
-        )
         payload = dict(requested_payload)
         origin_claim = None
         supersession_claim = None
@@ -929,6 +929,13 @@ def append_event(
                     "and cannot be retried"
                 )
 
+        # The deadline check and the recorded answer must use the same bus
+        # timestamp, inside the transaction that serializes competing answers.
+        timestamp = time.time()
+        _check_approval_references(
+            conn, topic=topic, actor=actor, caused_by=caused_by, payload=payload,
+            timestamp=timestamp,
+        )
         try:
             cur = conn.execute(
                 """
@@ -938,7 +945,7 @@ def append_event(
                 VALUES (?,?,?,?,?,?,?,?,?)
                 """,
                 (
-                    time.time(),
+                    timestamp,
                     topic,
                     actor,
                     schema_version,

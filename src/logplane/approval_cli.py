@@ -10,7 +10,7 @@ from typing import TextIO
 import httpx
 
 from logplane.approvals import (
-    ALLOW, DENY, approvals_view, latest_rules, parse_rule,
+    ALLOW, DENY, approval_deadline, approvals_view, latest_rules, parse_rule,
 )
 from logplane.projection import ACTIVE_TASK_STATUSES
 from logplane.topics import APPROVAL_TOPICS
@@ -61,7 +61,7 @@ def run(args, client, *, stdout: TextIO, stderr: TextIO, clock, render) -> int:
         if args.command == "approvals":
             return _list(args, client, stdout=stdout, clock=clock, render=render)
         if args.command in {"approve", "deny"}:
-            return _resolve(args, client, stdout=stdout, stderr=stderr, render=render)
+            return _resolve(args, client, stdout=stdout, stderr=stderr, clock=clock, render=render)
         return _rules(args, client, stdout=stdout, render=render)
     except httpx.HTTPStatusError as exc:
         # The bus explains refusals (already answered, wrong actor) in `detail`.
@@ -81,6 +81,13 @@ def _publish(args, intent: dict) -> dict:
     return _publish_event(args.url, args.token, intent)
 
 
+def _active(state, task, now) -> bool:
+    return (task is not None and task.assignment_id is not None
+            and task.status in ACTIVE_TASK_STATUSES
+            and not state.workflow_is_paused(task.correlation_id)
+            and (task.deadline_at is None or now < task.deadline_at))
+
+
 def _list(args, client, *, stdout, clock, render) -> int:
     from logplane.operator_controls import read_snapshot
 
@@ -91,11 +98,12 @@ def _list(args, client, *, stdout, clock, render) -> int:
 
     state, head, _, _, _ = read_snapshot(client)
     events = list(client.iter_events(through_id=head, topics=sorted(APPROVAL_TOPICS)))
+    now = clock()
     active = {
         task.assignment_id: task.task_id for task in state.tasks.values()
-        if task.assignment_id is not None and task.status in ACTIVE_TASK_STATUSES
+        if _active(state, task, now)
     }
-    rows = approvals_view(events, active_assignments=active, now=clock())
+    rows = approvals_view(events, active_assignments=active, now=now)
     if args.workflow:
         rows = [row for row in rows if row["correlation_id"] == args.workflow]
     if not args.all:
@@ -128,7 +136,7 @@ def _format_list(rows: list[dict], *, show_all: bool) -> str:
     return "\n".join(lines)
 
 
-def _resolve(args, client, *, stdout, stderr, render) -> int:
+def _resolve(args, client, *, stdout, stderr, clock, render) -> int:
     found = client.query(after_id=args.request_event - 1, limit=1)
     request = found[0] if found else None
     if (
@@ -163,13 +171,19 @@ def _resolve(args, client, *, stdout, stderr, render) -> int:
     }
     resolutions = client.query_all(
         after_id=args.request_event,
-        topics=["approval.resolved"],
+        topics=["approval.resolved", "approval.expired"],
         correlation_id=request.get("correlation_id"),
     )
     prior = next(
         (event for event in resolutions if event.get("caused_by") == args.request_event),
         None,
     )
+    deadline = approval_deadline(request["ts"], requested)
+    if ((prior is not None and prior["topic"] == "approval.expired")
+            or (prior is None and deadline is not None and clock() >= deadline)):
+        print(f"logplane: approval request #{args.request_event} has expired: "
+              "the gate is no longer waiting. Nothing was recorded.", file=stderr)
+        return 4
     if (
         prior is not None
         and prior.get("actor") == "human"
@@ -184,14 +198,10 @@ def _resolve(args, client, *, stdout, stderr, render) -> int:
 
             state = read_snapshot(client)[0]
             task = state.tasks.get(requested["task_id"])
-            if (
-                task is None
-                or task.assignment_id != requested["assignment_id"]
-                or task.status not in ACTIVE_TASK_STATUSES
-            ):
+            if not _active(state, task, clock()) or task.assignment_id != requested["assignment_id"]:
                 print(
                     f"logplane: approval request #{args.request_event} has expired: its attempt "
-                    "has ended, so an answer would reach nobody. Nothing was recorded.",
+                    "is no longer active. Nothing was recorded.",
                     file=stderr,
                 )
                 return 4
