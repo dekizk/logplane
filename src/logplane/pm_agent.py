@@ -278,6 +278,16 @@ def single_pm_lock():
         os.close(fd)
 
 
+def _resumable_key(task: TaskRecord, caused_by: Optional[int], key: str) -> str:
+    # A task pause can invalidate an in-flight decision or failure without
+    # removing its key from the log. Only an effect whose cause predates the
+    # resume needs a fresh key. Retrying that plan must keep the same key.
+    resumed = task.resumed_event_id
+    if resumed is not None and caused_by is not None and caused_by < resumed:
+        return f"{key}:resumed:{resumed}"
+    return key
+
+
 def plan_next_emission(
     state: PMState,
     now: float,
@@ -595,9 +605,11 @@ def plan_next_emission(
                 ),
             },
             "caused_by": dependency_event_id,
-            "idempotency_key": (
+            "idempotency_key": _resumable_key(
+                task,
+                dependency_event_id,
                 f"dependency-failed:task:{task.task_id}:"
-                f"dependency:{dependency_task_id}:event:{dependency_event_id}"
+                f"dependency:{dependency_task_id}:event:{dependency_event_id}",
             ),
         }
 
@@ -639,8 +651,10 @@ def plan_next_emission(
                 "max_retries": task.max_retries,
             },
             "caused_by": task.last_failure_event_id,
-            "idempotency_key": (
-                f"failed:task:{task.task_id}:failure:{task.last_failure_event_id}"
+            "idempotency_key": _resumable_key(
+                task,
+                task.last_failure_event_id,
+                f"failed:task:{task.task_id}:failure:{task.last_failure_event_id}",
             ),
         }
 
@@ -655,7 +669,9 @@ def plan_next_emission(
                 "reason": task.block_reason or "worker requires human input",
             },
             "caused_by": task.block_event_id,
-            "idempotency_key": f"decision-needed:{task.assignment_id}",
+            "idempotency_key": _resumable_key(
+                task, task.block_event_id, f"decision-needed:{task.assignment_id}",
+            ),
         }
 
     if collect_wf_policy:

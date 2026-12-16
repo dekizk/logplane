@@ -108,6 +108,27 @@ effect receivers, budget wording, and release validation.
 Evidence is recorded in the CLI, HTTP, and Hermes example trial notes; the
 Hermes notes also record credential-free coordination trials.
 
+## v0.16.0 — reliability hardening (in progress)
+
+Each fix should include a regression that fails on the previous behavior.
+
+- [x] Recover a decision request, terminal failure, or dependency failure when
+  a task pause wins the race with publication. Verify repeated pauses, replay,
+  snapshot restart, and duplicate delivery.
+- [ ] Preserve a settled tool approval or denial when standing rules change.
+- [ ] Enforce approval timeouts and cancellation, including what the CLI lists
+  as pending.
+- [ ] Stop offering capacity held by a cancelled executor that has not exited.
+- [ ] Prevent interruptions between model telemetry and usage accounting from
+  silently omitting charges.
+- [ ] Use exact monetary arithmetic for budget totals and reservations.
+- [ ] Distinguish ordinary file checksums from artifact references without
+  losing referenced files during backup or restore.
+- [ ] Verify the integration guide against the installed package and update
+  outdated compatibility guidance.
+- [ ] Run the full release checks and targeted failure trials on the combined
+  changes before the mixed-agent pilot.
+
 ## Completed release step — v0.8
 
 - [x] install the repository into a clean disposable environment and verify

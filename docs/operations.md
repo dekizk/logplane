@@ -559,6 +559,12 @@ acknowledges the resume. The PM consumes its own effects through the same
 ordered event cursor as every other command, so live state and fresh replay
 cannot observe those events in different orders.
 
+If a task pause arrives while the PM is publishing `decision.needed`,
+`task.failed`, or `task.dependency_failed`, the log can contain a stale event
+followed by an accepted one after resume. Both refer to the same original
+cause. For `decide` or `retry`, use the event ID shown by `logplane task`,
+not the first matching entry in the raw log.
+
 ```sh
 logplane pause task 12 --reason "hold during maintenance"
 logplane resume task 12 --reason "maintenance complete"
