@@ -205,6 +205,9 @@ v0.15.1 sink, four calls delivered twice left four receipts totaling $0.20
 after restart, including two conflicting second writes per delivery round.
 On upgrade, startup recovered a missing receipt once and preserved an
 existing null receipt unchanged.
+With a local Hermes stand-in, the smoke-test display and receipt also
+agreed on a reported $0.05, a reported zero, a fallback $0.15 estimate,
+and an unreported cost for malformed text.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 

@@ -212,6 +212,10 @@ outcomes. `WorkerRuntime` translates it into `task.completed`, `task.blocked`,
 or `task.attempt_failed`. The adapter also writes bounded model identity,
 duration, outcome type, and Hermes cost/token metadata to the separate
 `telemetry.model.*` stream. The PM never subscribes to these topics.
+If the usage file provides multiple USD amounts, the smoke test and bus
+use the [same cost priority](../../docs/operations.md#agent-limits-and-workflow-budgets):
+`cost_usd`, then `reported_cost_usd`, then `estimated_cost_usd`. Missing or
+null fields are skipped. A reported zero takes precedence over an estimate.
 
 Use the task number and workflow ID printed by `submit`. Replace the
 placeholders below with those values:

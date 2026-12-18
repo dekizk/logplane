@@ -5,27 +5,32 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional, Protocol
+from typing import Any, Iterator, Mapping, Optional, Protocol
 
 from logplane.artifacts import ArtifactStore
 from logplane.executors import AssignmentContext
 from logplane.topics import TELEMETRY_TOPICS
 
 
-def model_cost_usd(usage: Mapping[str, Any]) -> Optional[float]:
-    """Use the first non-null cost for receipts and summaries, even if it is zero."""
+def model_cost_fields(usage: Mapping[str, Any]) -> Iterator[tuple[str, float]]:
+    """Yield numeric costs in priority order, stopping at a malformed field."""
     for key in ("cost_usd", "reported_cost_usd", "estimated_cost_usd"):
         value = usage.get(key)
         if value is None:
             continue
-        # Only absence permits fallback. A malformed amount means unknown cost.
         if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
-            return None
+            return
         try:
-            return value if math.isfinite(value) else None
+            if not math.isfinite(value):
+                return
         except OverflowError:
-            return None  # Too large to represent as a finite cost.
-    return None
+            return  # Too large to represent as a finite cost.
+        yield key, value
+
+
+def model_cost_usd(usage: Mapping[str, Any]) -> Optional[float]:
+    """Use the first non-null cost for receipts and summaries, even if it is zero."""
+    return next((amount for _, amount in model_cost_fields(usage)), None)
 
 
 @dataclass(frozen=True)

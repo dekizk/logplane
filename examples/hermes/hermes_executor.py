@@ -23,7 +23,7 @@ from logplane.executors import (
     outcome_from_dict,
 )
 from logplane.limits import MAX_INLINE_RESULT_BYTES
-from logplane.telemetry import TelemetrySink
+from logplane.telemetry import TelemetrySink, model_cost_fields
 
 DEFAULT_TIMEOUT_SECONDS = 600.0
 DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
@@ -38,7 +38,6 @@ FORBIDDEN_ORCHESTRATION_TOOLSETS = frozenset(
 )
 USAGE_FIELDS = frozenset(
     {
-        "estimated_cost_usd",
         "cost_status",
         "cost_source",
         "input_tokens",
@@ -620,6 +619,7 @@ ASSIGNMENT_JSON
             if not isinstance(value, dict):
                 return None
             filtered = {key: value[key] for key in USAGE_FIELDS if key in value}
+            filtered.update(model_cost_fields(value))
             encoded = json.dumps(filtered, allow_nan=False).encode("utf-8")
             if len(encoded) > MAX_USAGE_BYTES:
                 return None

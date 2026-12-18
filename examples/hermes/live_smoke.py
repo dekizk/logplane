@@ -13,7 +13,7 @@ from logplane.artifacts import ArtifactStore
 from examples.hermes.hermes_executor import HermesExecutor
 from logplane.pm_agent import OrderedProjectionCursor, PMState, PM_TOPICS, reconcile
 from logplane.runtime import WorkerRuntime
-from logplane.telemetry import BusTelemetrySink, ProducerIdentity
+from logplane.telemetry import BusTelemetrySink, ProducerIdentity, model_cost_usd
 
 
 class DirectClient:
@@ -209,7 +209,7 @@ def main(argv: list[str] | None = None) -> None:
                     "Usage: "
                     f"model={usages[0].get('model')} "
                     f"tokens={usages[0].get('total_tokens')} "
-                    f"cost_usd={usages[0].get('estimated_cost_usd')}"
+                    f"cost_usd={model_cost_usd(usages[0])}"
                 )
             print(
                 "Telemetry: "
