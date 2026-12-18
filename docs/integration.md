@@ -308,10 +308,17 @@ and a stable invocation or tool-call id. The top-level `producer` envelope
 identifies the implementation and process that emitted it; provider and model
 identity remain invocation fields.
 
+The sink publishes a model terminal once. For a worker reporting against a
+task in its workflow, the bus records the terminal and the compact charge in
+one transaction. Retrying the same publication returns the original event.
+Use a distinct `invocation_id` for each model call in the same assignment,
+including internal retries. A failure and a completion cannot both claim
+the same call. Tool calls and model starts do not generate charges.
+
 Executors can use the framework-neutral sink without depending on PM internals:
 
 ```python
-from telemetry import BusTelemetrySink, ProducerIdentity
+from logplane import BusTelemetrySink, ProducerIdentity
 
 telemetry = BusTelemetrySink(
     bus,

@@ -852,6 +852,15 @@ as the conservative charge. Actual usage above a reservation is authoritative
 and may block subsequent assignments. A later policy change is a new event,
 not an edit, and only governs later admission decisions.
 
+The bus records a compact charge in the same transaction as each terminal
+model event for the task. Token usage comes from `total_tokens` or the sum
+of both input and output counts. For USD, send `cost_usd`; if absent, the
+bus checks `reported_cost_usd`, then `estimated_cost_usd`. A missing value
+does not count as zero. Charges and reservations use the decimal spelling of
+each decoded JSON number, with no tolerance or intermediate rounding: three
+$0.10 reservations fit a $0.30 limit. Display precision is not the admission
+precision. No charge can be recovered for a model call that was never reported.
+
 Use `--unbounded-tokens --reserve-tokens-per-assignment 0` or
 `--unbounded-cost --reserve-cost-per-assignment 0` to remove a budget
 explicitly. A limit and its reservation must be changed together. Attempt

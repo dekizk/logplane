@@ -19,6 +19,7 @@ from typing import Callable, Iterable, Optional
 from logplane.client import BusClient
 from logplane import pm_lock
 from logplane.legacy import check_legacy_environment
+from logplane.scheduling import COST_ARITHMETIC
 from logplane.projection import (
     ACTIVE_TASK_STATUSES,
     DEPENDENCY_TERMINAL_STATUSES,
@@ -804,6 +805,19 @@ def plan_next_emission(
         task, worker = assignment_candidate
         attempt = task.last_assignment_attempt + 1
         assignment_id = f"task:{task.task_id}:attempt:{attempt}"
+        control = state.workflow_control(task.correlation_id)
+        reservation: dict[str, object] = {}
+        if control is not None and control.policy_event_id is not None:
+            reservation = {
+                "workflow_policy_event_id": control.policy_event_id,
+                "budget_reservation": {
+                    "policy_event_id": control.policy_event_id,
+                    "tokens": control.reserve_tokens_per_assignment,
+                    "cost_usd": control.reserve_cost_usd_per_assignment,
+                },
+            }
+            if control.max_total_cost_usd is not None:
+                reservation["cost_arithmetic"] = COST_ARITHMETIC
         return {
             "topic": "task.assigned",
             "payload": {
@@ -843,36 +857,7 @@ def plan_next_emission(
                     if state.agent_policy(worker.name) is not None
                     else {}
                 ),
-                **(
-                    {
-                        "budget_reservation": {
-                            "policy_event_id": state.workflow_control(
-                                task.correlation_id
-                            ).policy_event_id,
-                            "tokens": state.workflow_control(
-                                task.correlation_id
-                            ).reserve_tokens_per_assignment,
-                            "cost_usd": state.workflow_control(
-                                task.correlation_id
-                            ).reserve_cost_usd_per_assignment,
-                        }
-                    }
-                    if state.workflow_control(task.correlation_id) is not None
-                    and state.workflow_control(task.correlation_id).policy_event_id
-                    is not None
-                    else {}
-                ),
-                **(
-                    {
-                        "workflow_policy_event_id": state.workflow_control(
-                            task.correlation_id
-                        ).policy_event_id
-                    }
-                    if state.workflow_control(task.correlation_id) is not None
-                    and state.workflow_control(task.correlation_id).policy_event_id
-                    is not None
-                    else {}
-                ),
+                **reservation,
                 **(
                     {"deadline_at": task.deadline_at}
                     if task.deadline_at is not None

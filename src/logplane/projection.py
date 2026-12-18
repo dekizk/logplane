@@ -8,10 +8,13 @@ the same reducer so their answers cannot drift from orchestration semantics.
 import json
 import math
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Callable, Iterable, Optional
 
 from logplane.scheduling import (
+    COST_ARITHMETIC,
     DEFAULT_TASK_PRIORITY,
+    exact_usd,
     task_schedule_key,
     validate_task_priority,
 )
@@ -238,6 +241,18 @@ class AssignmentAccountingRecord:
         return max(self.reserved_tokens, reported) if self.active or missing else reported
 
     def charged_cost_usd(self) -> float:
+        return float(self.exact_cost_usd())
+
+    def exact_cost_usd(self) -> Fraction:
+        reported = sum((exact_usd(item[2]) for item in self.usage.values()
+                        if item[2] is not None), Fraction())
+        if self.active or not self.usage or any(item[2] is None for item in self.usage.values()):
+            return max(exact_usd(self.reserved_cost_usd), reported)
+        return reported
+
+    def legacy_cost_usd(self) -> float:
+        # Only for replay of old task.assigned events. Even an old rounding
+        # error must not change whether a delivery became executable history.
         reported = sum(item[2] or 0.0 for item in self.usage.values())
         missing = not self.usage or any(item[2] is None for item in self.usage.values())
         return (
@@ -393,7 +408,7 @@ class PMState:
         records = self.workflow_accounting(correlation_id, index)
         return {
             "tokens": sum(record.charged_tokens() for record in records),
-            "cost_usd": sum(record.charged_cost_usd() for record in records),
+            "cost_usd": float(sum(record.exact_cost_usd() for record in records)) if records else 0,
             "attempts": len(records),
             "active_reservations": sum(1 for record in records if record.active),
             "missing_token_reports": sum(
@@ -421,33 +436,36 @@ class PMState:
         correlation_id: Optional[str],
         now: float,
         index: Optional["PlanningIndex"] = None,
+        *,
+        legacy_cost: bool = False,
     ) -> Optional[dict[str, object]]:
         control = self.workflow_control(correlation_id)
         if control is None or control.policy_event_id is None:
             return None
-        usage = self.workflow_budget_usage(correlation_id, index)
-        checks = (
-            ("attempts", control.max_attempts, 1),
-            (
-                "tokens",
-                control.max_total_tokens,
-                control.reserve_tokens_per_assignment,
-            ),
-            (
-                "cost_usd",
-                control.max_total_cost_usd,
-                control.reserve_cost_usd_per_assignment,
-            ),
-        )
-        for resource, maximum, reservation in checks:
-            if maximum is not None and usage[resource] + reservation > maximum:
-                return {
-                    "resource": resource,
-                    "used": usage[resource],
-                    "reservation": reservation,
-                    "maximum": maximum,
-                    "policy_event_id": control.policy_event_id,
-                }
+        records = self.workflow_accounting(correlation_id, index)
+
+        def blocked(resource: str, used: float, reservation: float, maximum: float) -> dict[str, object]:
+            return {"resource": resource, "used": used, "reservation": reservation,
+                    "maximum": maximum, "policy_event_id": control.policy_event_id}
+
+        if control.max_attempts is not None and len(records) >= control.max_attempts:
+            return blocked("attempts", len(records), 1, control.max_attempts)
+        if control.max_total_tokens is not None:
+            tokens = sum(record.charged_tokens() for record in records)
+            reserve = control.reserve_tokens_per_assignment
+            if tokens + reserve > control.max_total_tokens:
+                return blocked("tokens", tokens, reserve, control.max_total_tokens)
+        if control.max_total_cost_usd is not None:
+            limit = control.max_total_cost_usd
+            reservation = control.reserve_cost_usd_per_assignment
+            if legacy_cost:
+                used = sum(record.legacy_cost_usd() for record in records)
+                if used + reservation > limit:
+                    return blocked("cost_usd", used, reservation, limit)
+            else:
+                cost = sum((record.exact_cost_usd() for record in records), Fraction())
+                if cost + exact_usd(reservation) > exact_usd(limit):
+                    return blocked("cost_usd", float(cost), reservation, limit)
         started_at = self.workflow_first_created_at(correlation_id, index)
         if (
             control.max_wall_clock_seconds is not None
@@ -1519,6 +1537,10 @@ def _apply_task_assigned(
         else None
     )
     raw_reservation = payload.get("budget_reservation")
+    if "cost_arithmetic" in payload and (
+        payload["cost_arithmetic"] != COST_ARITHMETIC or raw_reservation is None
+    ):
+        return False
     reserved_tokens = 0
     reserved_cost = 0.0
     fenced_by_budget = False
@@ -1549,7 +1571,9 @@ def _apply_task_assigned(
             != control.reserve_tokens_per_assignment
             or reservation_cost
             != control.reserve_cost_usd_per_assignment
-            or state.workflow_budget_block(task.correlation_id, float(timestamp))
+            or state.workflow_budget_block(
+                task.correlation_id, float(timestamp), legacy_cost="cost_arithmetic" not in payload
+            )
             is not None
         )
     raw_fairness = payload.get("fairness")

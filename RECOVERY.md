@@ -128,6 +128,24 @@ older bus writers against an upgraded database: they cannot maintain this index.
 If older writers were used, stop them, upgrade, and rebuild before resuming.
 See [benchmark measurements and limitations](benchmarks/RESULTS.md).
 
+## Upgrading model usage accounting
+
+Back up the database and stop the workers and coordinator before upgrading.
+Start the new bus **first**, then use the matching coordinator and workers.
+Older buses expect a separate charge publication and cannot make the two
+writes atomic. Older workers' matching second writes are idempotent on the
+new bus.
+
+At startup (including initialization of a restored copy), the bus checks for
+completed or failed workflow model calls left without a compact charge by
+older writers. It appends the missing receipts at the end of the log before
+serving requests. It does not edit old rows, undo assignments or charge an
+already accounted invocation again. Repair and its progress cursor commit
+together. Later starts check only the new suffix. A restored log can therefore
+advance beyond the backup cursor by the number of recovered receipts. Check
+`logplane workflow` before resuming work: recovered charges can prevent
+another assignment under the existing budget.
+
 ## Optional local PM replay snapshots
 
 For long-running local logs, an **opt-in** disposable coordination snapshot

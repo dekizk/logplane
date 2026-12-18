@@ -23,7 +23,7 @@ from logplane.limits import (
     MAX_RETRY_AFTER_SECONDS,
     MAX_TASK_DEPENDENCIES,
 )
-from logplane.scheduling import DEFAULT_TASK_PRIORITY, validate_task_priority
+from logplane.scheduling import COST_ARITHMETIC, DEFAULT_TASK_PRIORITY, validate_task_priority
 from logplane.topics import KNOWN_TOPICS, TELEMETRY_TOPICS
 
 CURRENT_SCHEMA_VERSION = 2
@@ -824,6 +824,12 @@ def _task_assigned(event: _Event) -> None:
     _optional_positive_int_field(payload, "workflow_policy_event_id")
     _optional_positive_int_field(payload, "agent_policy_event_id")
     _validate_budget_reservation(payload.get("budget_reservation"))
+    if "cost_arithmetic" in payload and (
+        payload["cost_arithmetic"] != COST_ARITHMETIC or payload.get("budget_reservation") is None
+    ):
+        raise EventValidationError(
+            f"payload.cost_arithmetic must be {COST_ARITHMETIC} with a budget reservation"
+        )
     _validate_fairness(payload.get("fairness"))
     _validate_capabilities(payload)
     _validate_json_object(payload, "context", max_bytes=MAX_INLINE_CONTEXT_BYTES)

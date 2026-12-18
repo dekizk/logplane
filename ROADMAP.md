@@ -119,9 +119,9 @@ Each fix should include a regression that fails on the previous behavior.
 - [x] Enforce approval timeouts and cancellation, including what the CLI lists
   as pending.
 - [x] Stop offering capacity held by a cancelled executor that has not exited.
-- [ ] Prevent interruptions between model telemetry and usage accounting from
+- [x] Prevent interruptions between model telemetry and usage accounting from
   silently omitting charges.
-- [ ] Use exact monetary arithmetic for budget totals and reservations.
+- [x] Use exact monetary arithmetic for budget totals and reservations.
 - [ ] Distinguish ordinary file checksums from artifact references without
   losing referenced files during backup or restore.
 - [ ] Verify the integration guide against the installed package and update

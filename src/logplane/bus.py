@@ -33,7 +33,7 @@ from logplane.event_validation import (
     EventValidationError,
     IdempotencyConflict,
     _is_nonnegative_int,
-    _is_nonnegative_number,
+    _is_nonnegative_number as _is_nonnegative_number,
     _is_positive_int,
     _validate_correlation_id,
     validate_event,
@@ -42,9 +42,11 @@ from logplane.event_validation import (
 from logplane.approvals import approval_deadline
 from logplane.legacy import check_legacy_environment
 from logplane.scheduling import DEFAULT_TASK_PRIORITY
+from logplane.telemetry import model_cost_usd
 from logplane.version import VERSION
 
 DB_PATH = Path(os.environ.get("LOGPLANE_DB_PATH", Path.cwd() / "events.db"))
+_MODEL_TERMINALS = ("telemetry.model.completed", "telemetry.model.failed")
 
 
 def _read_default_max_retries() -> int:
@@ -209,6 +211,11 @@ def init_db() -> None:
             WHERE idempotency_key IS NOT NULL
             """
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_usage_parent ON events(caused_by) "
+            "WHERE topic = 'workflow.usage_recorded'"
+        )
+        _repair_model_usage(conn)
         # This is a rebuildable uniqueness projection over immutable adoption
         # events. Unlike ordinary idempotency keys, an external origin is
         # process/actor independent: two misconfigured bridge actor names must
@@ -409,10 +416,7 @@ def _resolve_correlation_id(
                 raise EventValidationError(
                     "usage accounting parent is malformed"
                 ) from exc
-            if parent["topic"] not in {
-                "telemetry.model.completed",
-                "telemetry.model.failed",
-            }:
+            if parent["topic"] not in _MODEL_TERMINALS:
                 raise EventValidationError(
                     "workflow.usage_recorded must follow terminal model telemetry"
                 )
@@ -430,27 +434,7 @@ def _resolve_correlation_id(
                 raise EventValidationError(
                     "usage accounting identity conflicts with telemetry"
                 )
-            usage = parent_payload.get("usage")
-            usage = usage if isinstance(usage, dict) else {}
-            expected_tokens = usage.get("total_tokens")
-            if not _is_nonnegative_int(expected_tokens):
-                input_tokens = usage.get("input_tokens")
-                output_tokens = usage.get("output_tokens")
-                expected_tokens = (
-                    input_tokens + output_tokens
-                    if _is_nonnegative_int(input_tokens)
-                    and _is_nonnegative_int(output_tokens)
-                    else None
-                )
-            expected_cost = usage.get(
-                "cost_usd", usage.get("estimated_cost_usd")
-            )
-            if not _is_nonnegative_number(expected_cost):
-                expected_cost = None
-            if (
-                payload.get("tokens") != expected_tokens
-                or payload.get("cost_usd") != expected_cost
-            ):
+            if payload != _usage_payload(parent_payload, caused_by):
                 raise EventValidationError(
                     "usage accounting values conflict with telemetry"
                 )
@@ -744,6 +728,104 @@ def _recover_concurrent_idempotent_claim(
     return row_to_dict(row)
 
 
+def _insert_event(
+    conn: sqlite3.Connection, timestamp: float, topic: str, actor: str,
+    schema_version: int, key: Optional[str], caused_by: Optional[int],
+    correlation_id: Optional[str], producer: Optional[dict], payload: dict,
+) -> int:
+    cur = conn.execute(
+        """
+        INSERT INTO events
+            (ts, topic, actor, schema_version, idempotency_key, caused_by,
+             correlation_id, producer, payload)
+        VALUES (?,?,?,?,?,?,?,?,?)
+        """,
+        (timestamp, topic, actor, schema_version, key, caused_by, correlation_id,
+         json.dumps(producer, sort_keys=True, separators=(",", ":")) if producer is not None else None,
+         json.dumps(payload, sort_keys=True, separators=(",", ":"))),
+    )
+    assert cur.lastrowid is not None
+    return cur.lastrowid
+
+
+def _usage_payload(terminal: dict, event_id: int) -> dict:
+    """The only model fields that cross into coordinator replay."""
+    usage = terminal.get("usage", {})
+    tokens = usage.get("total_tokens")
+    if not _is_nonnegative_int(tokens):
+        inputs, outputs = usage.get("input_tokens"), usage.get("output_tokens")
+        tokens = (inputs + outputs if _is_nonnegative_int(inputs)
+                  and _is_nonnegative_int(outputs) else None)
+    return {
+        "task_id": terminal["task_id"],
+        "assignment_id": terminal["assignment_id"],
+        "worker_instance_id": terminal["worker_instance_id"],
+        "invocation_id": terminal["invocation_id"],
+        "telemetry_event_id": event_id,
+        "tokens": tokens,
+        "cost_usd": model_cost_usd(usage),
+    }
+
+
+def _append_model_usage(
+    conn: sqlite3.Connection, event: dict, timestamp: float, *, repairing: bool = False
+) -> None:
+    """Append on the caller's transaction, never on a second connection."""
+    correlation_id = event["correlation_id"]
+    if correlation_id is None or event["actor"] == "pm":
+        return
+    terminal = event["payload"]
+    task = _find_task_created(conn, terminal["task_id"])
+    if task is None or task["correlation_id"] != correlation_id:
+        return  # Standalone telemetry has no workflow budget to charge.
+
+    usage = _usage_payload(terminal, event["id"])
+    # Match older sinks' second publish, including its idempotency identity.
+    key = f"accounting:model:{usage['assignment_id']}:{usage['invocation_id']}:terminal"
+    validate_event("workflow.usage_recorded", event["actor"], usage, event["id"], key,
+                   CURRENT_SCHEMA_VERSION, correlation_id, event["producer"])
+    existing = conn.execute(
+        "SELECT id, topic FROM events WHERE actor=? AND idempotency_key=?", (event["actor"], key)
+    ).fetchone()
+    if existing is not None:
+        if repairing and existing["topic"] == "workflow.usage_recorded":
+            # Older writers could record both terminal outcomes for a call.
+            # Never replace an existing charge or bill that invocation twice.
+            return
+        raise IdempotencyConflict(f"model invocation already accounted at event #{existing['id']}")
+    _insert_event(conn, timestamp, "workflow.usage_recorded", event["actor"],
+                  CURRENT_SCHEMA_VERSION, key, event["id"], correlation_id, event["producer"], usage)
+
+
+def _repair_model_usage(conn: sqlite3.Connection) -> None:
+    """Append missing pre-upgrade charges at the head, not in the replayed prefix."""
+    previous = conn.execute(
+        "SELECT value FROM bus_metadata WHERE name='usage_checked_through'"
+    ).fetchone()
+    start = int(previous["value"]) if previous else 0
+    head = conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+    if head <= start:
+        return
+    # Only decode unpaired terminals. The cursor commits with the repairs;
+    # on later starts the indexed lookup only covers the new suffix.
+    for row in conn.execute(
+        """
+        SELECT t.* FROM events t
+        WHERE t.topic IN (?, ?) AND t.id > ? AND t.id <= ?
+          AND t.schema_version = 2 AND t.correlation_id IS NOT NULL AND t.producer IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM events u
+                          WHERE u.topic = 'workflow.usage_recorded' AND u.caused_by = t.id)
+        ORDER BY t.id
+        """, (*_MODEL_TERMINALS, start, head),
+    ):
+        event = row_to_dict(row)
+        _append_model_usage(conn, event, time.time(), repairing=True)
+    conn.execute(
+        "INSERT OR REPLACE INTO bus_metadata(name,value) VALUES ('usage_checked_through',?)",
+        (str(head),),
+    )
+
+
 def append_event(
     topic: str,
     actor: str,
@@ -937,26 +1019,9 @@ def append_event(
             timestamp=timestamp,
         )
         try:
-            cur = conn.execute(
-                """
-                INSERT INTO events
-                    (ts, topic, actor, schema_version, idempotency_key, caused_by,
-                     correlation_id, producer, payload)
-                VALUES (?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    timestamp,
-                    topic,
-                    actor,
-                    schema_version,
-                    idempotency_key,
-                    caused_by,
-                    resolved_correlation_id,
-                    json.dumps(producer, sort_keys=True, separators=(",", ":"))
-                    if producer is not None
-                    else None,
-                    json.dumps(payload, sort_keys=True, separators=(",", ":")),
-                ),
+            event_id = _insert_event(
+                conn, timestamp, topic, actor, schema_version, idempotency_key,
+                caused_by, resolved_correlation_id, producer, payload,
             )
         except sqlite3.IntegrityError:
             if idempotency_key is None:
@@ -980,11 +1045,11 @@ def append_event(
                 producer=producer,
             )
             return row_to_dict(row)
-        row = conn.execute("SELECT * FROM events WHERE id = ?", (cur.lastrowid,)).fetchone()
+        row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
         if topic == "task.created":
             conn.execute(
                 "INSERT INTO task_identity(task_id,created_event_id) VALUES (?,?)",
-                (payload["task_id"], cur.lastrowid),
+                (payload["task_id"], event_id),
             )
         if origin_claim is not None:
             conn.execute(
@@ -992,7 +1057,7 @@ def append_event(
                 UPDATE external_origin_claims SET event_id = ?
                 WHERE system = ? AND task_ref = ?
                 """,
-                (cur.lastrowid, *origin_claim),
+                (event_id, *origin_claim),
             )
         if supersession_claim is not None:
             conn.execute(
@@ -1000,9 +1065,12 @@ def append_event(
                 UPDATE task_supersession_claims SET event_id = ?
                 WHERE task_id = ?
                 """,
-                (cur.lastrowid, supersession_claim),
+                (event_id, supersession_claim),
             )
-    return row_to_dict(row)
+        event = row_to_dict(row)
+        if topic in _MODEL_TERMINALS:
+            _append_model_usage(conn, event, timestamp)
+    return event
 
 
 def fetch_after(

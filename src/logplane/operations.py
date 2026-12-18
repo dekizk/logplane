@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from fractions import Fraction
 from typing import Iterable, Optional
 
 from logplane.projection import (
@@ -18,6 +19,8 @@ from logplane.projection import (
     retry_budget_exhausted,
     retry_grant_used,
 )
+from logplane.scheduling import exact_usd
+from logplane.telemetry import model_cost_usd
 
 _UNSET_CANDIDATE = object()
 
@@ -950,9 +953,9 @@ def summarize_telemetry(events: Iterable[dict]) -> dict:
         "input_tokens": 0.0,
         "output_tokens": 0.0,
         "total_tokens": 0.0,
-        "cost_usd": 0.0,
         "duration_ms": 0.0,
     }
+    cost_total = Fraction()
     usage_samples = 0
     cost_samples = 0
     by_model: dict[tuple[object, object], dict] = {}
@@ -965,12 +968,7 @@ def summarize_telemetry(events: Iterable[dict]) -> dict:
         total_tokens = _number(usage.get("total_tokens"))
         if total_tokens is None:
             total_tokens = input_tokens + output_tokens
-        cost = _first_number(
-            usage,
-            "reported_cost_usd",
-            "estimated_cost_usd",
-            "cost_usd",
-        )
+        cost = model_cost_usd(usage)
         duration = _number(payload.get("duration_ms")) or 0.0
         usage_totals["input_tokens"] += input_tokens
         usage_totals["output_tokens"] += output_tokens
@@ -978,9 +976,6 @@ def summarize_telemetry(events: Iterable[dict]) -> dict:
         usage_totals["duration_ms"] += duration
         if usage:
             usage_samples += 1
-        if cost is not None:
-            usage_totals["cost_usd"] += cost
-            cost_samples += 1
         model_key = (payload.get("provider"), payload.get("model"))
         group = by_model.setdefault(
             model_key,
@@ -989,13 +984,16 @@ def summarize_telemetry(events: Iterable[dict]) -> dict:
                 "model": payload.get("model"),
                 "invocations": 0,
                 "total_tokens": 0.0,
-                "cost_usd": 0.0,
+                "cost_usd": Fraction(),
             },
         )
         group["invocations"] += 1
         group["total_tokens"] += total_tokens
         if cost is not None:
-            group["cost_usd"] += cost
+            amount = exact_usd(cost)
+            cost_total += amount
+            group["cost_usd"] += amount
+            cost_samples += 1
 
     terminal_model_topics = Counter(
         event.get("topic") for event in model_terminal.values()
@@ -1017,7 +1015,8 @@ def summarize_telemetry(events: Iterable[dict]) -> dict:
             "open": len(set(tool_started) - set(tool_terminal)),
         },
         "usage": {
-            key: _clean_number(value) for key, value in usage_totals.items()
+            **{key: _clean_number(value) for key, value in usage_totals.items()},
+            "cost_usd": _display_cost(cost_total),
         },
         "usage_samples": usage_samples,
         "cost_samples": cost_samples,
@@ -1025,7 +1024,7 @@ def summarize_telemetry(events: Iterable[dict]) -> dict:
             {
                 **group,
                 "total_tokens": _clean_number(group["total_tokens"]),
-                "cost_usd": _clean_number(group["cost_usd"]),
+                "cost_usd": _display_cost(group["cost_usd"]),
             }
             for _, group in sorted(
                 by_model.items(), key=lambda item: (str(item[0][0]), str(item[0][1]))
@@ -1112,12 +1111,8 @@ def _number(value: object) -> Optional[float]:
     return None
 
 
-def _first_number(mapping: dict, *keys: str) -> Optional[float]:
-    for key in keys:
-        value = _number(mapping.get(key))
-        if value is not None:
-            return value
-    return None
+def _display_cost(value: Fraction) -> int | float:
+    return value.numerator if value.denominator == 1 else float(value)
 
 
 def _clean_number(value: float) -> int | float:

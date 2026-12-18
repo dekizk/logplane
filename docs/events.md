@@ -104,6 +104,11 @@ earlier releases still replays:
   (since v0.10). Workflow policy patches may add token, cost, attempt, and
   wall-clock limits. Historical assignments without these fields remain
   replayable and uncharged unless their history supplies accounting evidence.
+- For a finite cost budget, new PM assignments include the top-level payload
+  field `cost_arithmetic: "decimal_v1"`. The PM and worker use exact decimal
+  sums for those deliveries. Replaying an unmarked assignment retains its
+  original floating-point admission check, even when rounding affected it.
+  The reservation object and executor wire format are unchanged.
 
 Core v2 topics:
 
@@ -135,7 +140,7 @@ Core v2 topics:
 | `workflow.paused` | PM | Acknowledges the request-time assignment snapshot; replay interrupts only assignments that still match |
 | `workflow.policy_set` | PM/operator | Materializes or changes immutable workflow concurrency and budget policy |
 | `agent.policy_set` | PM/operator | Materializes or changes immutable concurrency policy for one logical agent |
-| `workflow.usage_recorded` | telemetry sink | Carries compact validated model usage into workflow accounting |
+| `workflow.usage_recorded` | bus on behalf of worker | Commits compact usage with a completed or failed model call; `caused_by` identifies that terminal event |
 | `workflow.resume_requested` | human/agent | Requests that a paused workflow continue |
 | `workflow.resumed` | PM | Re-enables ordinary reconciliation for the workflow |
 | `decision.needed` | PM | Requests one human decision for a blocked attempt |
