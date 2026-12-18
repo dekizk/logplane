@@ -152,6 +152,41 @@ class RuntimeOutcomeTests(RuntimeTestCase):
                 if isinstance(outcome, PermanentFailure):
                     self.assertFalse(final["payload"]["retryable"])
 
+    def test_invalid_artifacts_are_permanent_without_publishing_private_results(self):
+        ref = {"sha256": "a" * 64, "kind": "report", "size_bytes": 3, "media_type": "text/plain"}
+        for result in (
+            {"sha256": "a" * 64},
+            {"nested": [{"artifact": {"file": "private.txt", "sha256": "a" * 64}}]},
+            {"artifacts": [{**ref, "size_bytes": -1}]},
+            {"first": ref, "second": [{**ref, "size_bytes": 4}]},
+        ):
+            with self.subTest(result=result):
+                bus = self.run_outcome(Completed("private summary", result),
+                                       unexpected_exceptions_retryable=True)
+                self.assertEqual(["agent.registered", "task.started", "task.attempt_failed"],
+                                 [e["topic"] for e in bus.published])
+                failure = bus.published[-1]
+                self.assertEqual("invalid_executor_output", failure["payload"]["failure_code"])
+                self.assertFalse(failure["payload"]["retryable"])
+                self.assertEqual(10, failure["caused_by"])
+                self.assertNotIn("private", str(failure))
+                self.assertNotIn(ref["sha256"], str(failure))
+
+    def test_oversized_result_keeps_its_existing_failure_code(self):
+        bus = self.run_outcome(Completed("large", {"data": "x" * 16384}))
+        failure = bus.published[-1]["payload"]
+        self.assertEqual("result_too_large", failure["failure_code"])
+        self.assertFalse(failure["retryable"])
+
+    def test_unencodable_completion_never_reaches_the_http_client(self):
+        for outcome in (Completed("bad\ud800"), Completed("ok", {"items": ["bad\ud800"]})):
+            with self.subTest(outcome=outcome):
+                bus = self.run_outcome(outcome)
+                failure = bus.published[-1]
+                self.assertEqual("task.attempt_failed", failure["topic"])
+                self.assertEqual("invalid_executor_output", failure["payload"]["failure_code"])
+                self.assertIn("UTF-8", failure["payload"]["reason"])
+
     def test_unexpected_exception_policy_is_explicit(self):
         class Broken:
             def execute(self, assignment):
@@ -218,6 +253,23 @@ class RuntimeOutcomeTests(RuntimeTestCase):
         runtime.run()
         self.assertTrue(runtime.stop_event.is_set())
         self.assertEqual(0, executor.calls)
+
+    def test_refusal_of_a_valid_completion_is_not_reclassified_as_bad_output(self):
+        class RejectingBus(FakeBus):
+            def publish(self, topic, payload, **kwargs):
+                if topic == "task.completed":
+                    request = httpx.Request("POST", "http://bus/events")
+                    raise httpx.HTTPStatusError("refused", request=request,
+                                                response=httpx.Response(422, request=request))
+                return super().publish(topic, payload, **kwargs)
+
+        bus = RejectingBus([assigned_event()])
+        worker = WorkerRuntime(bus, name="alice", instance_id="alice-1",
+                               executor=StaticExecutor(Completed("ok", {"value": 42})),
+                               heartbeat_seconds=100, log=lambda _: None)
+        worker.run()
+        self.assertEqual(1, worker.exit_code)
+        self.assertNotIn("task.attempt_failed", [event["topic"] for event in bus.published])
 
     def test_dependency_references_are_resolved_for_the_executor(self):
         completion = {

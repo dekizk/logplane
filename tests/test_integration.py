@@ -4,10 +4,12 @@ import time
 import unittest
 from pathlib import Path
 
+import httpx
+
 from logplane import bus
 from logplane.adoption import AdoptionBridge, AdoptionMode, ExternalOrigin
 from logplane.executors import Blocked, Completed, InProcessExecutor
-from logplane.pm_agent import PMState, PM_TOPICS, apply_event, reconcile
+from logplane.pm_agent import PMState, PM_TOPICS, apply_event, initial_cursor, reconcile
 from logplane.runtime import WorkerRuntime
 
 
@@ -29,6 +31,63 @@ class DirectClient:
 
 
 class ExistingAgentIntegrationTests(unittest.TestCase):
+    def test_bad_result_fails_once_and_the_same_worker_runs_the_next_task(self):
+        for title in ("bad result", "good result"):
+            bus.append_event("task.created", "human", {
+                "title": title, "retry_policy": {"max_retries": 0},
+            }, correlation_id="results")
+        calls = []
+        receipts = []
+        reported = threading.Event()
+        pm = DirectClient("pm")
+
+        class LostReply(DirectClient):
+            def publish(self, topic, payload, **kwargs):
+                event = super().publish(topic, payload, **kwargs)
+                if topic == "task.attempt_failed":
+                    receipts.append(event["id"])
+                    if len(receipts) == 1:
+                        raise httpx.ReadError("lost acknowledgement after commit")
+                    reported.set()
+                return event
+
+        def execute(assignment):
+            calls.append(assignment.task_id)
+            if assignment.task_id == 1:
+                return Completed("private summary", {"files": [{"sha256": "a" * 64}]})
+            return Completed("ok", {"files": [{"file": "ok.txt", "sha256": "b" * 64}]})
+
+        def events():
+            cursor = initial_cursor(pm)
+            first, = reconcile(cursor.state, pm, cursor=cursor)
+            yield first
+            self.assertTrue(reported.wait(3), "invalid result did not produce a failure receipt")
+            yield first  # duplicate delivery must not run the executor twice
+            cursor.catch_up(pm)
+            failed, second = reconcile(cursor.state, pm, cursor=cursor)
+            self.assertEqual(("task.failed", "task.assigned"), (failed["topic"], second["topic"]))
+            self.assertEqual("invalid_executor_output", failed["payload"]["reason_code"])
+            yield second
+
+        runtime = WorkerRuntime(
+            LostReply("alice"), name="alice", instance_id="alice-1",
+            executor=InProcessExecutor(execute), heartbeat_seconds=100, publish_retry_seconds=0.01,
+            unexpected_exceptions_retryable=True, log=lambda _: None,
+        )
+        runtime.run(events())
+        self.assertEqual((0, 0), (runtime.exit_code, runtime.active_count))
+        self.assertEqual([1, 2], calls)
+        failure, = bus.fetch_after(0, ["task.attempt_failed"])
+        self.assertEqual([failure["id"]] * 2, receipts)
+        self.assertFalse(failure["payload"]["retryable"])
+        self.assertEqual("attempt-failed:task:1:attempt:1", failure["idempotency_key"])
+        self.assertEqual([], bus.fetch_after(0, ["agent.stopped", "task.assignment_expired"]))
+        completed, = bus.fetch_after(0, ["task.completed"])
+        self.assertEqual(2, completed["payload"]["task_id"])
+        cursor = initial_cursor(pm)
+        self.assertEqual(["failed", "completed"], [t.status for t in cursor.state.tasks.values()])
+        self.assertEqual([], reconcile(cursor.state, pm, cursor=cursor))
+
     def test_active_task_cancellation_reaches_adapter_and_terminal_log(self):
         root = bus.append_event(
             "task.created",

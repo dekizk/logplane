@@ -292,6 +292,13 @@ failure does not spin: the PM immediately reconciles it to terminal
 `task.failed`. Blocking for a human decision does not consume the retry
 budget.
 
+If a `Completed` outcome contains a malformed artifact reference or invalid
+UTF-8, the worker reports `invalid_executor_output` instead of publishing
+the bad completion. Oversized inline results retain `result_too_large`.
+Both are permanent attempt failures: the worker stays available and no
+automatic retry runs. Fix the adapter and [check its output](integration.md#adapter-checks)
+before requesting a manual retry.
+
 Losing a worker is not the task's failure, so a lease expiry has its own
 allowance. Every new `task.created` records
 `payload.lease_policy.max_expiries`, materialized from

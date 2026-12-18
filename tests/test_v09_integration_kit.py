@@ -170,6 +170,19 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(report.ok, report.to_dict())
         self.assertEqual("Completed", report.outcome_type)
 
+    def test_probe_validates_nested_result_artifacts_like_the_worker(self):
+        digest = "a" * 64
+        valid = {"files": [{"filename": "note.txt", "sha256": digest}],
+                 "artifact": {"kind": "report", "media_type": "text/plain",
+                              "size_bytes": 4, "sha256": digest}}
+        report = check_executor(PythonAgentAdapter(lambda _: Completed("done", valid)))
+        self.assertTrue(report.ok, report.to_dict())
+        invalid = check_executor(PythonAgentAdapter(lambda _: Completed("done", {"sha256": digest})))
+        self.assertFalse(invalid.ok)
+        failure, = [check for check in invalid.checks if check.required and not check.ok]
+        self.assertEqual("outcome validation", failure.name)
+        self.assertIn("file_sha256", failure.detail)
+
     def test_configured_cli_uses_protocol_v1(self):
         code = (
             "import json,sys; request=json.load(sys.stdin); "

@@ -21,11 +21,12 @@ from logplane.executors import (
     Blocked,
     Completed,
     Executor,
+    Outcome,
     PermanentFailure,
     RetryableFailure,
+    completion_result,
     ensure_outcome,
     json_size,
-    mutable_json,
 )
 from logplane.limits import MAX_INLINE_DEPENDENCY_BYTES, MAX_INLINE_RESULT_BYTES
 from logplane.projection import PMState, PROJECTION_TOPICS, apply_event
@@ -947,6 +948,7 @@ class WorkerRuntime:
             )
             if started is None:
                 return
+            outcome: Outcome
             if json_size(assignment.dependencies) > MAX_INLINE_DEPENDENCY_BYTES:
                 if not self._transition_phase(
                     assignment,
@@ -1001,9 +1003,19 @@ class WorkerRuntime:
                         "executor result exceeds the inline coordination limit",
                     )
                 else:
+                    # Invalid adapter data is a permanent failure of this
+                    # attempt, not a refused lifecycle write or a lost worker.
+                    try:
+                        result = completion_result(outcome)
+                    except ValueError as exc:
+                        self._publish_attempt_failed(
+                            assignment, lifecycle,
+                            PermanentFailure("invalid_executor_output", f"invalid result: {exc}"),
+                        )
+                        return
                     payload = {**lifecycle, "summary": outcome.summary}
-                    if outcome.result:
-                        payload["result"] = mutable_json(outcome.result)
+                    if result:
+                        payload["result"] = result
                     self._publish_while_owned(
                         assignment_id,
                         "task.completed",

@@ -15,6 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, Union
 
+from logplane.artifacts import collect_artifact_refs
 from logplane.executor_protocol import (
     LEGACY_PROTOCOL_VERSION,
     assignment_message,
@@ -439,6 +440,20 @@ class Completed:
             "result",
             _immutable_json_object(self.result, "result"),
         )
+
+
+def completion_result(outcome: Completed) -> dict[str, Any]:
+    """Prepare the JSON the bus will see, including nested objects and arrays."""
+    result = mutable_json(outcome.result)
+    collect_artifact_refs(result, {})
+    # The inline size check uses ASCII escapes, which can mask lone
+    # surrogates that the HTTP client's UTF-8 request encoder will reject.
+    try:
+        outcome.summary.encode("utf-8")
+        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("executor summary and result must be valid UTF-8") from exc
+    return result
 
 
 @dataclass(frozen=True)

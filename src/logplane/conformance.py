@@ -13,6 +13,7 @@ from logplane.executors import (
     OUTCOME_TYPES,
     PermanentFailure,
     RetryableFailure,
+    completion_result,
     json_size,
     outcome_from_dict,
 )
@@ -130,13 +131,14 @@ def check_executor(executor, *, close: bool = True) -> ConformanceReport:
                 )
             )
     except Exception as exc:
-        checks.append(
-            ConformanceCheck(
-                "probe execution",
-                False,
-                f"probe raised {exc.__class__.__name__}: {exc}",
-            )
-        )
+        if isinstance(outcome, OUTCOME_TYPES):
+            checks.append(ConformanceCheck(
+                "outcome validation", False, f"invalid {type(outcome).__name__}: {exc}",
+            ))
+        else:
+            checks.append(ConformanceCheck(
+                "probe execution", False, f"probe raised {exc.__class__.__name__}: {exc}",
+            ))
     finally:
         if close:
             close_hook = getattr(executor, "close", None)
@@ -184,7 +186,7 @@ def _outcome_payload(outcome) -> dict:
         return {
             "status": "completed",
             "summary": outcome.summary,
-            "result": dict(outcome.result),
+            "result": completion_result(outcome),
         }
     if isinstance(outcome, Blocked):
         return {"status": "blocked", "reason": outcome.reason}

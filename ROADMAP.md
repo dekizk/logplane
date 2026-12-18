@@ -159,7 +159,7 @@ Add a failing regression for each case, then verify the fix on the combined bran
   seven $0.10 completions under a $0.70 cap written on Python 3.11 and read on
   3.13. Preserve the historical admission decision or stop for explicit review
   if ambiguous. Never automatically reassign completed work.
-- [ ] **Keep invalid results local to the task.** A rejected artifact shape
+- [x] **Keep invalid results local to the task.** A rejected artifact shape
   should produce one permanent attempt failure, not a worker shutdown and
   repeated execution on replacement workers. Check with zero retries.
 - [ ] **Handle null cost fields.** Check `cost_usd`, `reported_cost_usd`, then
@@ -187,6 +187,15 @@ assignments or edits to history. Snapshot reload and backup/restore agreed.
 With the seventh completion withheld in a separate local trial, both PM
 startup modes stopped at assignment #40 with 43 events unchanged. Delivering
 the original completion as #44 restored the completed state on attempt one.
+
+Local invalid-result check: at `be37854`, a nested bare SHA-256 digest caused
+HTTP 422 and the worker exited without reporting an outcome. With the fix,
+one single-slot Python worker ran four zero-retry tasks. A malformed artifact
+and invalid UTF-8 each produced one permanent `invalid_executor_output`
+failure. The valid task after each completed on the same instance. No lease
+expired and no rejected result entered the log. A subprocess adapter and a
+mock HTTP adapter also failed the malformed result once with five retries
+available.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 
