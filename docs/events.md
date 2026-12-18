@@ -21,8 +21,15 @@ Every stored event uses the same envelope:
 
 New built-in events use top-level `schema_version: 2` by default. Unknown
 topics remain permitted so applications can extend the bus without changing
-its core, but they are not automatically coordination topics and receive no
-built-in payload validation.
+its core. They are not automatically coordination topics and have no
+topic-specific payload schema.
+
+All new events, including custom topics, share the
+[file checksum and artifact rules](../RECOVERY.md#file-checksums-and-stored-artifacts).
+Ambiguous or malformed artifact data is rejected with HTTP 422 before the
+event is committed. An identical retry of an old event still returns its
+receipt. The PM can copy existing task context and human decisions into an
+assignment without reinterpreting those historical inputs.
 
 Validation and recovery deliberately operate at three different layers:
 

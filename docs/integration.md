@@ -343,6 +343,13 @@ to telemetry metadata automatically. Content capture is opt-in and requires an
 kind}` references. Files are written atomically, deduplicated by SHA-256, made
 user-only, and verified on reads. One artifact is limited to 16 MiB.
 
+If your agent returns a file inventory, use `{"file": "notes.txt", "sha256": "..."}`
+with the file's lowercase hexadecimal digest, or use `file_sha256` for a
+standalone checksum. This keeps the checksum in the log without requiring
+the original file at restore time. For stored bytes, pass the complete
+`ArtifactStore` reference instead. See the
+[recovery rules](../RECOVERY.md#file-checksums-and-stored-artifacts).
+
 The store performs no automatic deletion. A digest can be shared by several
 immutable events, so retention may delete only blobs proven unreferenced by the
 event log. Treat the artifact directory as sensitive local data: use a private

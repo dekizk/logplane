@@ -122,7 +122,7 @@ Each fix should include a regression that fails on the previous behavior.
 - [x] Prevent interruptions between model telemetry and usage accounting from
   silently omitting charges.
 - [x] Use exact monetary arithmetic for budget totals and reservations.
-- [ ] Distinguish ordinary file checksums from artifact references without
+- [x] Distinguish ordinary file checksums from artifact references without
   losing referenced files during backup or restore.
 - [ ] Verify the integration guide against the installed package and update
   outdated compatibility guidance.

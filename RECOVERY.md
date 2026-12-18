@@ -22,9 +22,33 @@ logplane storage-audit --config logplane.local.json \
 The audit scans all event payloads, including telemetry, completed tasks, and
 nested custom-event references. It verifies referenced hashes/sizes and reports
 aged, unreferenced files, unclassified files, and missing/corrupt/symlinked data.
-Ambiguous digest-bearing objects or unreadable event JSON stop classification;
-they are not silently treated as unreachable. References must carry `sha256`,
-`size_bytes`, `media_type`, and `kind` (extra wrapper fields are allowed).
+
+### File checksums and stored artifacts
+
+The bus and recovery tools distinguish two kinds of data. The same rules
+apply to existing logs without rewriting them:
+
+- A complete `{sha256, size_bytes, media_type, kind}` object anywhere in a
+  payload is a stored artifact. Extra wrapper fields, including a filename,
+  never hide a reference. Each occurrence is validated; the bytes are copied
+  only once per digest.
+- A lowercase SHA-256 digest describing a file is metadata when the object
+  names a nonempty `file`, `filename`, or `path`, or has both `kind: "file"`
+  and `size_bytes`. It must have no `media_type`; if present, `kind` must be
+  `"file"` and `size_bytes` a nonnegative integer. The file need not exist on
+  this machine. Recovery never opens the named path. It still checks any
+  references nested inside that metadata.
+
+Use `file_sha256` for a checksum without file metadata. In `artifact`,
+`artifacts`, `artifact_ref`, or `artifact_refs`, a digest-bearing entry must
+be a complete reference. Telemetry's `artifacts` array always requires full
+references. Missing or corrupt referenced bytes still prevent a backup.
+
+The bus refuses new ambiguous digest objects before commit. A historical
+bare `{"sha256": "..."}`, malformed reference, conflicting sizes or unreadable
+event JSON stops recovery with the event ID. Preserve the database and all
+artifact stores for inspection; do not edit history or delete files to bypass
+the check.
 
 **Nothing is deleted.** A file absent from this event prefix may be about to be
 published, or referenced by another database sharing the store. Age alone is

@@ -40,6 +40,7 @@ from logplane.event_validation import (
 )
 
 from logplane.approvals import approval_deadline
+from logplane.artifacts import ArtifactError, collect_artifact_refs
 from logplane.legacy import check_legacy_environment
 from logplane.scheduling import DEFAULT_TASK_PRIORITY
 from logplane.telemetry import model_cost_usd
@@ -826,6 +827,42 @@ def _repair_model_usage(conn: sqlite3.Connection) -> None:
     )
 
 
+def _check_embedded_artifacts(conn: sqlite3.Connection, event: dict) -> None:
+    """Check the JSON recovery will see, before committing a new event."""
+    payload = event["payload"]
+    try:
+        collect_artifact_refs(payload, {})
+    except ArtifactError:
+        if event["topic"] != "task.assigned" or event["actor"] != "pm":
+            raise
+        # Assignments repeat immutable inputs. An ambiguous pre-upgrade input
+        # must not wedge the coordinator. Exempt only copies verified against
+        # their source events; recovery still reports the original ambiguity.
+        def same_input(original: object, copied: object) -> bool:
+            # Python equality alone would accept true in place of size 1.
+            return json.dumps(original, sort_keys=True) == json.dumps(copied, sort_keys=True)
+
+        created = _find_task_created(conn, payload["task_id"])
+        if created is None or not same_input(
+            json.loads(created["payload"]).get("context", {}), payload.get("context", {})
+        ):
+            raise
+        for answer in payload.get("decisions", []):
+            row = conn.execute(
+                "SELECT payload FROM events WHERE id=? AND topic='decision.made'",
+                (answer["event_id"],),
+            ).fetchone()
+            if row is None:
+                raise
+            original = json.loads(row["payload"])
+            if original.get("task_id") != payload["task_id"] or not same_input(
+                original.get("decision"), answer["decision"]
+            ):
+                raise
+        remaining = {k: v for k, v in payload.items() if k not in ("context", "decisions")}
+        collect_artifact_refs(remaining, {})
+
+
 def append_event(
     topic: str,
     actor: str,
@@ -1068,6 +1105,10 @@ def append_event(
                 (event_id, supersession_claim),
             )
         event = row_to_dict(row)
+        try:
+            _check_embedded_artifacts(conn, event)
+        except ArtifactError as exc:
+            raise EventValidationError(str(exc)) from exc
         if topic in _MODEL_TERMINALS:
             _append_model_usage(conn, event, timestamp)
     return event

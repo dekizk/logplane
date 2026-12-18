@@ -762,6 +762,19 @@ class BusApiTests(unittest.TestCase):
         self.assertEqual(created.json(), fetched.json())
         self.assertEqual(404, self.client.get("/events/999").status_code)
 
+    def test_ambiguous_digest_is_rejected_before_it_can_break_recovery(self):
+        event = {"topic": "custom.inventory", "actor": "worker", "payload": {"sha256": "a" * 64},
+                 "idempotency_key": "export:one"}
+        response = self.client.post("/events", json=event)
+        self.assertEqual(422, response.status_code)
+        self.assertIn("file_sha256", response.json()["detail"])
+        self.assertEqual(0, self.client.get("/health").json()["last_event_id"])
+        event["payload"]["file"] = "notes.txt"
+        accepted = self.client.post("/events", json=event)
+        self.assertEqual(200, accepted.status_code)
+        self.assertEqual(1, accepted.json()["id"])
+        self.assertEqual(accepted.json(), self.client.post("/events", json=event).json())
+
     def test_query_validation_still_translates_errors_to_http_422(self):
         for route in ("/events", "/events/stream"):
             with self.subTest(route=route):
