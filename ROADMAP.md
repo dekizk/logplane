@@ -162,7 +162,7 @@ Add a failing regression for each case, then verify the fix on the combined bran
 - [x] **Keep invalid results local to the task.** A rejected artifact shape
   should produce one permanent attempt failure, not a worker shutdown and
   repeated execution on replacement workers. Check with zero retries.
-- [ ] **Handle null cost fields.** Check `cost_usd`, `reported_cost_usd`, then
+- [x] **Handle null cost fields.** Check `cost_usd`, `reported_cost_usd`, then
   `estimated_cost_usd`. Skip missing or null fields, preserve zero and treat an
   invalid non-null value as unreported rather than falling through. Verify
   receipts, summaries and admission with a null primary and a $0.05 estimate.
@@ -198,6 +198,13 @@ mock HTTP adapter also failed the malformed result once with five retries
 available. In a follow-up HTTP encoding check, invalid text in each of the
 four outcome types produced a single permanent failure. The adapter probe
 rejected all four before publication.
+
+Local null-cost check: a $0.05 estimate with a null primary blocked a $0.04
+reservation under a $0.08 cap and allowed $0.10 under a $0.15 cap. With the
+v0.15.1 sink, four calls delivered twice left four receipts totaling $0.20
+after restart, including two conflicting second writes per delivery round.
+On upgrade, startup recovered a missing receipt once and preserved an
+existing null receipt unchanged.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 

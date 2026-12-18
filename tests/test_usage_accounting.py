@@ -14,7 +14,7 @@ from unittest.mock import patch
 from logplane import AssignmentContext, BusTelemetrySink, ProducerIdentity, WorkerRuntime, bus
 from logplane import cli
 from logplane.approvals import ApprovalGate
-from logplane.operations import summarize_telemetry
+from logplane.operations import summarize_telemetry, workflow_view
 from logplane.pm_agent import PM_TOPICS, initial_cursor, plan_next_emission, reconcile
 from logplane.projection import replay_events
 from logplane.projection_store import load_projection, save_projection
@@ -237,6 +237,63 @@ os._exit(78)
         usage = initial_cursor(self.pm).state.workflow_budget_usage("flow")
         self.assertEqual(0.31, usage["cost_usd"])
         self.assertEqual(0.31, summarize_telemetry(bus.fetch_after(0, None))["usage"]["cost_usd"])
+
+    def test_null_primary_charges_estimate_and_blocks_an_over_budget_assignment(self):
+        self.policy(0.08, 0.04)
+        task = self.assign()
+        terminal = self.sink.model_completed(
+            task, invocation_id="one", provider="example", model="model", duration_ms=2,
+            usage={"cost_usd": None, "estimated_cost_usd": 0.05},
+        )
+        self.finish(task)
+        receipt, = bus.fetch_after(0, ["workflow.usage_recorded"])
+        self.assertEqual(terminal["id"], receipt["caused_by"])
+        self.assertEqual(0.05, receipt["payload"]["cost_usd"])
+        state = initial_cursor(self.pm).state
+        view = workflow_view(state, "flow", now=self.now, lease_seconds=20,
+                             telemetry_events=bus.fetch_after(0, None))
+        self.assertEqual(0.05, view["telemetry"]["usage"]["cost_usd"])
+        self.assertEqual(0.05, view["telemetry"]["by_model"][0]["cost_usd"])
+        self.assertEqual(1, view["telemetry"]["cost_samples"])
+        self.assertEqual(0.05, view["budget"]["cost_usd"])
+        self.assertEqual(0, view["budget"]["missing_cost_reports"])
+        self.assertEqual("cost_usd", view["budget"]["blocked"]["resource"])
+        self.assertIsNone(plan_next_emission(state, self.now))
+
+    def test_null_cost_on_failed_call_releases_unused_reservation_at_exact_limit(self):
+        self.policy(0.15, 0.10)
+        task = self.assign()
+        self.sink.model_failed(
+            task, invocation_id="one", provider="example", model="model", duration_ms=2,
+            error_code="busy", retryable=True,
+            usage={"cost_usd": None, "reported_cost_usd": None, "estimated_cost_usd": 0.05},
+        )
+        self.finish(task)
+        self.assertEqual(0.05, initial_cursor(self.pm).state.workflow_budget_usage("flow")["cost_usd"])
+        self.assertEqual(2, self.assign().task_id)
+
+    def test_legacy_null_second_write_conflicts_without_losing_or_duplicating_the_charge(self):
+        from fastapi.testclient import TestClient
+
+        task = self.assign()
+        terminal = self.sink.model_completed(
+            task, invocation_id="one", provider="example", model="model", duration_ms=2,
+            usage={"reported_cost_usd": 0.05},
+        )
+        receipt, = bus.fetch_after(0, ["workflow.usage_recorded"])
+        self.assertEqual(0.05, receipt["payload"]["cost_usd"])
+        # v0.15.1 did not recognize reported_cost_usd and wrote null with the
+        # same idempotency key after the new bus had already recorded the cost.
+        with patch.object(bus, "API_TOKEN", None), TestClient(bus.app) as client:
+            response = client.post("/events", json={
+                "topic": "workflow.usage_recorded", "actor": self.worker.actor,
+                "payload": {**receipt["payload"], "cost_usd": None},
+                "caused_by": terminal["id"], "correlation_id": task.correlation_id,
+                "producer": self.producer.to_dict(),
+                "idempotency_key": f"accounting:model:{task.assignment_id}:one:terminal",
+            })
+        self.assertEqual(409, response.status_code)
+        self.assertEqual([receipt], bus.fetch_after(0, ["workflow.usage_recorded"]))
 
     def test_explicit_charge_rejects_wrong_amount_or_producer(self):
         task = self.assign()

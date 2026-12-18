@@ -157,8 +157,16 @@ See [benchmark measurements and limitations](benchmarks/RESULTS.md).
 Back up the database and stop the workers and coordinator before upgrading.
 Start the new bus **first**, then use the matching coordinator and workers.
 Older buses expect a separate charge publication and cannot make the two
-writes atomic. Older workers' matching second writes are idempotent on the
-new bus.
+writes atomic. An older worker's second write is idempotent only when it
+matches the receipt already committed by the new bus.
+
+For example, the v0.15.1 sink sends a null cost for
+`{"reported_cost_usd": 0.05}` or
+`{"cost_usd": null, "estimated_cost_usd": 0.05}`. The new bus has already
+recorded $0.05 from the model event. The conflicting second write with the
+same key returns HTTP 409. The original charge stands exactly once. Verify
+the `workflow.usage_recorded` event for that invocation and upgrade the
+worker; do not submit another charge with a different key.
 
 At startup (including initialization of a restored copy), the bus checks for
 completed or failed workflow model calls left without a compact charge by
@@ -169,6 +177,10 @@ together. Later starts check only the new suffix. A restored log can therefore
 advance beyond the backup cursor by the number of recovered receipts. Check
 `logplane workflow` before resuming work: recovered charges can prevent
 another assignment under the existing budget.
+
+An existing receipt with a null cost is not a missing receipt. Budget replay
+keeps that original accounting decision even if the current usage summary
+can recover an estimate from the raw telemetry.
 
 ### Legacy cost admission review
 

@@ -13,14 +13,19 @@ from logplane.topics import TELEMETRY_TOPICS
 
 
 def model_cost_usd(usage: Mapping[str, Any]) -> Optional[float]:
-    """Use the same cost for the accounting receipt and the operator view."""
-    value = usage.get("cost_usd", usage.get("reported_cost_usd", usage.get("estimated_cost_usd")))
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
-        return None
-    try:
-        return value if math.isfinite(value) else None
-    except OverflowError:
-        return None  # An unrepresentably large metadata value is not a valid report.
+    """Use the first non-null cost for receipts and summaries, even if it is zero."""
+    for key in ("cost_usd", "reported_cost_usd", "estimated_cost_usd"):
+        value = usage.get(key)
+        if value is None:
+            continue
+        # Only absence permits fallback. A malformed amount means unknown cost.
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+            return None
+        try:
+            return value if math.isfinite(value) else None
+        except OverflowError:
+            return None  # Too large to represent as a finite cost.
+    return None
 
 
 @dataclass(frozen=True)

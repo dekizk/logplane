@@ -876,9 +876,16 @@ not an edit, and only governs later admission decisions.
 
 The bus records a compact charge in the same transaction as each terminal
 model event for the task. Token usage comes from `total_tokens` or the sum
-of both input and output counts. For USD, send `cost_usd`; if absent, the
-bus checks `reported_cost_usd`, then `estimated_cost_usd`. A missing value
-does not count as zero. Charges and reservations use the decimal spelling of
+of both input and output counts.
+
+For USD, the bus and usage summaries check `cost_usd`, `reported_cost_usd`,
+then `estimated_cost_usd`, skipping missing and `null` fields. The first
+non-null value wins, including zero. If it is not a finite, nonnegative
+number, the cost is unreported; a lower-priority estimate cannot replace it.
+For example, `{"cost_usd": null, "estimated_cost_usd": 0.05}` counts as
+$0.05, while `{"cost_usd": 0, "estimated_cost_usd": 0.05}` counts as $0.
+
+Charges and reservations use the decimal spelling of
 each decoded JSON number, with no tolerance or intermediate rounding: three
 $0.10 reservations fit a $0.30 limit. Display precision is not the admission
 precision. No charge can be recovered for a model call that was never reported.
