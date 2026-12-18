@@ -970,6 +970,7 @@ def _doctor(client: ObserverClient, *, now: float, lease_seconds: float) -> dict
     health = client.health()
     events = client.query_all(topics=list(PROJECTION_TOPICS))
     state, invalid_count = _replay_with_ignored_count(events)
+    state.require_resolved_budgets()
     index = state.planning_index()
     selected = state.next_assignment_candidate(now, lease_seconds, index=index)
     workers = worker_views(state, now=now, lease_seconds=lease_seconds, index=index)

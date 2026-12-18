@@ -155,7 +155,7 @@ Add a failing regression for each case, then verify the fix on the combined bran
   wait, answer at +1s and recheck at +10s. For the same active attempt, call ID,
   tool and input, return the original allow or deny and event ID without a new
   expiry. Still deny a late live poll, an expired request or changed input.
-- [ ] **Protect legacy budget replay across Python versions.** Reproduce the
+- [x] **Protect legacy budget replay across Python versions.** Reproduce the
   seven $0.10 completions under a $0.70 cap written on Python 3.11 and read on
   3.13. Preserve the historical admission decision or stop for explicit review
   if ambiguous. Never automatically reassign completed work.
@@ -178,6 +178,15 @@ a fresh hook process returned the original human answer. After reassignment,
 the old hook was denied and only the new attempt could use a standing allow
 rule. The isolated bus recorded one request, one human answer and no expiry.
 This exercised the CLI and hook, not a live model.
+
+Local [legacy budget replay](RECOVERY.md#legacy-cost-admission-review) check:
+v0.15.1 on Python 3.11 wrote seven $0.10 completions under $0.70; Python
+3.13 replayed them. In reverse, 3.13 wrote sixteen under $1.60 and 3.11
+replayed them. Both retained all completions and charges, with no new
+assignments or edits to history. Snapshot reload and backup/restore agreed.
+With the seventh completion withheld in a separate local trial, both PM
+startup modes stopped at assignment #40 with 43 events unchanged. Delivering
+the original completion as #44 restored the completed state on attempt one.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 

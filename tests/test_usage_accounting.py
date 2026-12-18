@@ -1,5 +1,6 @@
 """A reported model call and its budget charge must survive or fail together."""
 
+import io
 import json
 import sqlite3
 import subprocess
@@ -11,6 +12,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from logplane import AssignmentContext, BusTelemetrySink, ProducerIdentity, WorkerRuntime, bus
+from logplane import cli
+from logplane.approvals import ApprovalGate
 from logplane.operations import summarize_telemetry
 from logplane.pm_agent import PM_TOPICS, initial_cursor, plan_next_emission, reconcile
 from logplane.projection import replay_events
@@ -291,6 +294,139 @@ os._exit(78)
         worker = WorkerRuntime(DirectClient("alice"), name="alice", instance_id="alice-1", executor=None)
         self.assertFalse(worker._assignment_is_accepted(legacy))
         self.assertTrue(worker._assignment_is_accepted(bus.fetch_event(accepted.assignment_event_id)))
+
+    def legacy_boundary(self, count, *, within_attempt=False):
+        """Write unmarked v0.15 deliveries, leaving the last one unsettled."""
+        tasks = 2 if within_attempt else count
+        for i in range(4, tasks):
+            bus.append_event("task.created", "human", {"title": str(i)}, correlation_id="flow")
+        self.policy(count / 10, 0.10)
+        for _ in range(tasks - 1):
+            plan = plan_next_emission(initial_cursor(self.pm).state, self.now)
+            plan["payload"].pop("cost_arithmetic")
+            task = AssignmentContext.from_event(self.pm.publish(**plan))
+            for index in range(count - 1 if within_attempt else 1):
+                self.report(task, str(index), 0.10)
+            self.finish(task)
+        plan = plan_next_emission(initial_cursor(self.pm).state, self.now)
+        plan["payload"].pop("cost_arithmetic")
+        return self.pm.publish(**plan)
+
+    def test_legacy_seventh_completion_is_not_reassigned_after_upgrade(self):
+        # Python 3.11 accepted 0.6 + 0.1; 3.13 summed the first six as
+        # 0.6000000000000001. The old assignment did not record its writer.
+        event = self.legacy_boundary(7)
+        task = AssignmentContext.from_event(event)
+        self.report(task, "last", 0.10)
+        self.finish(task)
+        cursor = initial_cursor(self.pm)
+        state = cursor.state
+        self.assertEqual(["completed"] * 7, [t.status for t in state.tasks.values()])
+        self.assertEqual(0.70, state.workflow_budget_usage("flow")["cost_usd"])
+        self.assertEqual(event["id"], state.last_scheduling_assignment_event_id)
+        self.assertEqual([], reconcile(state, self.pm, cursor=cursor, now=self.now))
+        self.assertEqual(7, len(bus.fetch_after(0, ["task.assigned"])))
+        # A later, larger policy can admit *new* work using decimal_v1.
+        self.policy(0.80, 0.10)
+        bus.append_event("task.created", "human", {"title": "next"}, correlation_id="flow")
+        next_task = self.assign()
+        self.assertEqual(8, next_task.task_id)
+        delivery = bus.fetch_event(next_task.assignment_event_id)
+        self.assertEqual("decimal_v1", delivery["payload"]["cost_arithmetic"])
+        worker = WorkerRuntime(DirectClient("alice"), name="alice", instance_id="alice-1", executor=None)
+        self.assertTrue(worker._assignment_is_accepted(delivery))
+
+    def test_other_fences_still_reject_an_unmarked_boundary_assignment(self):
+        event = self.legacy_boundary(7)
+        history = bus.fetch_after(0, None)[:-1]
+        stale = {**event, "payload": {**event["payload"], "workflow_policy_event_id": 1}}
+        state = replay_events([*history, stale])
+        self.assertEqual("open", state.tasks[7].status)
+        self.assertEqual("task:7:attempt:2", plan_next_emission(state, self.now)["payload"]["assignment_id"])
+
+    def test_legacy_reverse_rounding_within_one_attempt_preserves_completion(self):
+        # Fifteen invocations: 3.13 accepted 1.5 + 0.1 where 3.11 refused.
+        event = self.legacy_boundary(16, within_attempt=True)
+        self.finish(AssignmentContext.from_event(event))
+        state = initial_cursor(self.pm).state
+        self.assertEqual("completed", state.tasks[2].status)
+        self.assertEqual(1.60, state.workflow_budget_usage("flow")["cost_usd"])
+        self.assertIsNone(plan_next_emission(state, self.now))
+
+    def test_ambiguous_legacy_prefix_cannot_execute_or_retry_even_after_restart(self):
+        event = self.legacy_boundary(7)
+        worker = WorkerRuntime(DirectClient("alice"), name="alice", instance_id="alice-1", executor=None)
+        self.assertFalse(worker._assignment_is_accepted(event))
+        prefix = load_projection(bus.DB_PATH)
+        self.assertTrue(save_projection(bus.DB_PATH, prefix))
+        cached = load_projection(bus.DB_PATH)
+        self.assertEqual(0, cached.replayed_events)
+        for state in (prefix.state, cached.state, initial_cursor(self.pm).state):
+            with self.assertRaisesRegex(ValueError, f"legacy.*#{event['id']}.*review"):
+                reconcile(state, self.pm, now=self.now + 3600)
+        self.assertEqual(7, len(bus.fetch_after(0, ["task.assigned"])))
+        self.assertEqual([], bus.fetch_after(0, ["task.assignment_expired"]))
+        self.finish(AssignmentContext.from_event(event))
+        resumed = load_projection(bus.DB_PATH)
+        self.assertEqual(1, resumed.replayed_events)
+        self.assertEqual(vars(initial_cursor(self.pm).state), vars(resumed.state))
+        self.assertEqual("completed", resumed.state.tasks[7].status)
+        self.assertEqual([], reconcile(resumed.state, self.pm, now=self.now))
+
+    def test_legacy_review_denies_approvals_and_surfaces_the_assignment_to_operators(self):
+        event = self.legacy_boundary(7)
+        assignment = AssignmentContext.from_event(event)
+        client = DirectClient("alice")
+        gate = ApprovalGate.for_assignment(client, assignment)
+        self.assertIn("no longer owns", gate.check("Read").reason)
+        err = io.StringIO()
+        code = cli.main(["explain", "7"], client_factory=lambda *a, **kw: client,
+                        stdout=io.StringIO(), stderr=err)
+        self.assertEqual(2, code)
+        self.assertIn(f"assignment #{event['id']} for task 7", err.getvalue())
+        self.assertIn("operator review", err.getvalue())
+
+    def test_legacy_review_does_not_trust_an_unrelated_or_incomplete_completion(self):
+        event = self.legacy_boundary(7)
+        task = AssignmentContext.from_event(event)
+        self.report(task, "reported", 0.10)
+        self.finish(task)
+        *events, completion = bus.fetch_after(0, None)
+        for change in ({"caused_by": 1}, {"correlation_id": "wrong"}, {"actor": "other"},
+                       {"payload": {**completion["payload"], "worker_instance_id": None}}):
+            with self.subTest(change=change):
+                state = replay_events([*events, {**completion, **change}])
+                with self.assertRaisesRegex(ValueError, "operator review"):
+                    plan_next_emission(state, self.now)
+
+    def test_conflicting_legacy_history_cannot_be_cleared_by_a_late_completion(self):
+        event = self.legacy_boundary(7)
+        self.finish(AssignmentContext.from_event(event))
+        *events, completion = bus.fetch_after(0, None)
+        # A coordinator that rejected the disputed delivery could already
+        # have offered attempt 2. Attempt 1's late result cannot settle that.
+        competing = {**event, "id": event["id"] + 1, "payload": {
+            **event["payload"], "assignment_id": "task:7:attempt:2", "attempt": 2,
+            "cost_arithmetic": "decimal_v1",
+        }}
+        state = replay_events([*events, competing, {**completion, "id": event["id"] + 2}])
+        with self.assertRaisesRegex(ValueError, "operator review"):
+            plan_next_emission(state, self.now)
+
+    def test_divergent_global_cursor_during_legacy_review_requires_review(self):
+        event = self.legacy_boundary(7)
+        created = bus.append_event("task.created", "human", {"title": "other"}, correlation_id="other")
+        self.finish(AssignmentContext.from_event(event))
+        *events, completion = bus.fetch_after(0, None)
+        competing = {**event, "id": created["id"] + 1, "correlation_id": "other",
+                     "caused_by": created["id"], "payload": {
+                         "task_id": 8, "assignment_id": "task:8:attempt:1", "attempt": 1,
+                         "assignee": "alice", "worker_instance_id": "alice-1",
+                         "fairness": event["payload"]["fairness"],
+                     }}
+        state = replay_events([*events, competing, {**completion, "id": competing["id"] + 1}])
+        with self.assertRaisesRegex(ValueError, "operator review"):
+            plan_next_emission(state, self.now)
 
     def test_policy_and_usage_totals_keep_sub_cent_precision_and_stay_json_numbers(self):
         self.policy(0.0000000003, 0.0000000001)

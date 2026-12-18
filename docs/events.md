@@ -113,8 +113,11 @@ earlier releases still replays:
   replayable and uncharged unless their history supplies accounting evidence.
 - For a finite cost budget, new PM assignments include the top-level payload
   field `cost_arithmetic: "decimal_v1"`. The PM and worker use exact decimal
-  sums for those deliveries. Replaying an unmarked assignment retains its
-  original floating-point admission check, even when rounding affected it.
+  sums for those deliveries. An older unmarked reservation is checked with
+  both historical floating-point sums, independent of the replay interpreter.
+  If only one permits it, a matching completion can preserve the finished
+  work but the assignment alone cannot authorize execution. Unresolved cases
+  [stop scheduling for review](../RECOVERY.md#legacy-cost-admission-review).
   The reservation object and executor wire format are unchanged.
 
 Core v2 topics:

@@ -23,6 +23,7 @@ def read_snapshot(observer, *, key=None, anchor=None):
             anchored = event
         if key and event.get('actor') == 'human' and event.get('idempotency_key') == key:
             prior, accepted = event, applied
+    state.require_resolved_budgets()
     return state, head, prior, anchored, accepted
 
 
@@ -88,6 +89,7 @@ def intervene(observer, publish, *, command, task_id, reason=None, anchor=None,
                 if any(canonical(recorded.get(k)) != canonical(v) for k, v in intent.items()):
                     raise ValueError('recorded event does not match submitted intent')
                 event, accepted, found = recorded, applied, True
+        state.require_resolved_budgets()
         if not found:
             raise ValueError(f'event #{event["id"]} was recorded but could not be verified; '
                              'retry the same command/key, do not assume success')

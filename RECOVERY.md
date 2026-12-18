@@ -170,6 +170,36 @@ advance beyond the backup cursor by the number of recovered receipts. Check
 `logplane workflow` before resuming work: recovered charges can prevent
 another assignment under the existing budget.
 
+### Legacy cost admission review
+
+Older assignments did not record which floating-point sum governed admission.
+For example, a seventh $0.10 reservation under a $0.70 cap could fit on one
+Python version but not another. Replay checks both historical sums, including
+usage within each attempt. When they agree, the decision stands. New
+`decimal_v1` assignments always use exact decimal amounts.
+
+If the sums disagree, replay can preserve a completion tied to the original
+assignment event, task, workflow, worker and process instance. A start or a
+usage receipt alone is not proof of completion. With insufficient or conflicting
+evidence, the PM stops **before** publishing anything from that projection,
+including lease expiries. The hold covers the whole database because worker
+capacity and scheduling order are shared. Workers and approval hooks cannot
+act on provisional assignments.
+
+If you see `ambiguous legacy cost admission`:
+
+1. Keep workers and the PM stopped. Preserve a [verified backup](#create-and-verify-a-complete-bundle).
+2. Use the assignment event ID in the error to inspect `GET /events/{id}`
+   on the bus, then `logplane tail CORRELATION_ID --from-id 0`. Compare
+   assignment IDs, outcomes and external receipts. Derived views also stop
+   on the ambiguity; the raw events remain available.
+3. If you have a more complete verified history, restore it separately and
+   run `logplane doctor` against that bus before resuming. Otherwise review
+   the original deployment and external effects before moving any verified
+   unfinished work to a fresh database. There is no automatic override.
+   Do not edit the log, invent a completion or retry the disputed task
+   just to clear the hold. Clearing the snapshot does not resolve it.
+
 ## Optional local PM replay snapshots
 
 For long-running local logs, an **opt-in** disposable coordination snapshot

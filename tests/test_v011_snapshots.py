@@ -99,6 +99,15 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(state.assignment_accounting["task:1:attempt:1"].charged_tokens(),
                          decoded.assignment_accounting["task:1:attempt:1"].charged_tokens())
 
+    def test_decode_rejects_invalid_legacy_review_state(self):
+        self.seed()
+        state = load_projection(self.path).state
+        for reviews in (None, [], {"4": 1}, {4: 999}):
+            with self.subTest(reviews=reviews):
+                state.legacy_budget_reviews = reviews
+                with self.assertRaisesRegex(ValueError, "legacy budget reviews"):
+                    decode_state(encode_state(state))
+
     def test_decode_rejects_non_finite_numbers(self):
         self.seed()
         encoded = encode_state(load_projection(self.path).state)

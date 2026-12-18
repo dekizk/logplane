@@ -313,6 +313,9 @@ def plan_next_emission(
     the coordinator cannot yet tell silence from not having looked; a replaced
     or unregistered worker still expires.
     """
+    # A provisional reservation also affects global fairness and worker
+    # capacity. Don't reconcile even lease expiry from an ambiguous history.
+    state.require_resolved_budgets()
     # Collect the lowest-task-id candidate for each reconciliation priority in
     # one sorted scan of the tasks (instead of sorting and rescanning once per
     # priority). Cancellation has top precedence, so it returns immediately.

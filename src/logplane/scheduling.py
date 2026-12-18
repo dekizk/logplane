@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from fractions import Fraction
-from typing import Optional
+from math import isinf
+from typing import Iterable, Optional
 
 
 COST_ARITHMETIC = "decimal_v1"
@@ -21,6 +22,27 @@ def exact_usd(value: float) -> Fraction:
     precision setting. Convert to a JSON number only for display, not admission.
     """
     return Fraction(str(value)) if value else Fraction()
+
+
+def legacy_cost_sum(values: Iterable[float], *, compensated: bool) -> float:
+    """Reproduce both historical float sums, independent of the replay host.
+
+    All inputs are non-negative floats. Older CPython added left to right;
+    newer versions accumulate the rounding residual (Neumaier summation).
+    Neither decimal sums nor a tolerance reproduce those admission boundaries.
+    """
+    total = correction = 0.0
+    for value in values:
+        updated = total + value
+        if compensated:
+            if isinf(updated):
+                return updated
+            if total >= value:
+                correction += (total - updated) + value
+            else:
+                correction += (value - updated) + total
+        total = updated
+    return total + correction
 
 
 def validate_task_priority(value: object) -> str:

@@ -658,7 +658,8 @@ class WorkerRuntime:
                     event["payload"].get("task_id")
                 )
                 return (
-                    task is not None
+                    not self._admission_state.legacy_budget_reviews
+                    and task is not None
                     and task.status == "assigned"
                     and task.assignment_event_id == target_id
                     and task.assignment_id == event["payload"].get("assignment_id")

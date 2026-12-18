@@ -266,7 +266,8 @@ def current_owner(
     task = state.tasks.get(task_id)
     worker = state.workers.get(actor)
     return (
-        task is not None and task.status in ACTIVE_TASK_STATUSES
+        not state.legacy_budget_reviews
+        and task is not None and task.status in ACTIVE_TASK_STATUSES
         and task.assignment_id == assignment_id
         and task.assignment_event_id == assignment_event_id
         and task.correlation_id == correlation_id

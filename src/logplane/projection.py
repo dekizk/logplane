@@ -15,6 +15,7 @@ from logplane.scheduling import (
     COST_ARITHMETIC,
     DEFAULT_TASK_PRIORITY,
     exact_usd,
+    legacy_cost_sum,
     task_schedule_key,
     validate_task_priority,
 )
@@ -250,10 +251,12 @@ class AssignmentAccountingRecord:
             return max(exact_usd(self.reserved_cost_usd), reported)
         return reported
 
-    def legacy_cost_usd(self) -> float:
+    def legacy_cost_usd(self, *, compensated: bool) -> float:
         # Only for replay of old task.assigned events. Even an old rounding
         # error must not change whether a delivery became executable history.
-        reported = sum(item[2] or 0.0 for item in self.usage.values())
+        reported = legacy_cost_sum(
+            (item[2] or 0.0 for item in self.usage.values()), compensated=compensated
+        )
         missing = not self.usage or any(item[2] is None for item in self.usage.values())
         return (
             max(self.reserved_cost_usd, reported)
@@ -269,10 +272,22 @@ class PMState:
         self.workflows: dict[str, WorkflowControlRecord] = {}
         self.agent_policies: dict[str, AgentPolicyRecord] = {}
         self.assignment_accounting: dict[str, AssignmentAccountingRecord] = {}
+        # Disputed assignment event ID -> task ID. Reconstruct the possible
+        # execution to match its receipts, but never authorize work from
+        # provisional state. This also survives a snapshot boundary.
+        self.legacy_budget_reviews: dict[int, int] = {}
         # Derived exclusively from accepted task.assigned events. This is the
         # round-robin cursor, not hidden mutable scheduler state.
         self.last_scheduling_assignment_event_id: Optional[int] = None
         self.last_scheduled_workflow_key: Optional[tuple[int, str]] = None
+
+    def require_resolved_budgets(self) -> None:
+        if self.legacy_budget_reviews:
+            event_id, task_id = next(iter(self.legacy_budget_reviews.items()))
+            raise ValueError(
+                f"ambiguous legacy cost admission at assignment #{event_id} for task {task_id}; "
+                "operator review required before scheduling (see RECOVERY.md)"
+            )
 
     def workflow_control(self, correlation_id: Optional[str]) -> Optional[WorkflowControlRecord]:
         if correlation_id is None:
@@ -437,7 +452,7 @@ class PMState:
         now: float,
         index: Optional["PlanningIndex"] = None,
         *,
-        legacy_cost: bool = False,
+        legacy_compensated: Optional[bool] = None,
     ) -> Optional[dict[str, object]]:
         control = self.workflow_control(correlation_id)
         if control is None or control.policy_event_id is None:
@@ -458,8 +473,11 @@ class PMState:
         if control.max_total_cost_usd is not None:
             limit = control.max_total_cost_usd
             reservation = control.reserve_cost_usd_per_assignment
-            if legacy_cost:
-                used = sum(record.legacy_cost_usd() for record in records)
+            if legacy_compensated is not None:
+                used = legacy_cost_sum(
+                    (record.legacy_cost_usd(compensated=legacy_compensated) for record in records),
+                    compensated=legacy_compensated,
+                )
                 if used + reservation > limit:
                     return blocked("cost_usd", used, reservation, limit)
             else:
@@ -544,6 +562,7 @@ class PMState:
         skip_task_ids: frozenset[int] = frozenset(),
         index: Optional["PlanningIndex"] = None,
     ) -> list[tuple[TaskRecord, WorkerRecord]]:
+        self.require_resolved_budgets()
         if index is None:
             index = self.planning_index()
         candidates: list[tuple[TaskRecord, WorkerRecord]] = []
@@ -1498,13 +1517,19 @@ def _apply_task_assigned(
     assignee = payload.get("assignee")
     if not isinstance(assignment_id, str) or not isinstance(assignee, str):
         return False
-    if task.assignment_id is not None:
-        return False
     attempt = (
         _positive_int(payload.get("attempt"))
         or task.last_assignment_attempt + 1
     )
     if attempt != task.last_assignment_attempt + 1:
+        return False
+    if task.assignment_id is not None:
+        if (task.assignment_event_id in state.legacy_budget_reviews
+                and assignment_id != task.assignment_id):
+            # Both attempts claim the same slot. A late completion for the
+            # first cannot prove what happened to the competing delivery.
+            state.legacy_budget_reviews[event_id] = task_id
+            return True
         return False
     fenced_by_control = (
         task.status in {"pause_requested", "paused", "resume_requested"}
@@ -1544,6 +1569,7 @@ def _apply_task_assigned(
     reserved_tokens = 0
     reserved_cost = 0.0
     fenced_by_budget = False
+    ambiguous_budget = False
     if raw_reservation is not None:
         if not isinstance(raw_reservation, dict):
             return False
@@ -1571,11 +1597,22 @@ def _apply_task_assigned(
             != control.reserve_tokens_per_assignment
             or reservation_cost
             != control.reserve_cost_usd_per_assignment
-            or state.workflow_budget_block(
-                task.correlation_id, float(timestamp), legacy_cost="cost_arithmetic" not in payload
-            )
-            is not None
         )
+        if not fenced_by_budget:
+            if ("cost_arithmetic" not in payload and control is not None
+                    and control.max_total_cost_usd is not None):
+                # The writer didn't identify which sum it used. Compare the
+                # admission decisions, not the totals. Other fences still win.
+                plain, compensated = (
+                    state.workflow_budget_block(
+                        task.correlation_id, timestamp, legacy_compensated=mode
+                    ) is not None
+                    for mode in (False, True)
+                )
+                fenced_by_budget = plain and compensated
+                ambiguous_budget = plain != compensated
+            else:
+                fenced_by_budget = state.workflow_budget_block(task.correlation_id, timestamp) is not None
     raw_fairness = payload.get("fairness")
     fairness_policy = None
     previous_assignment_event_id = None
@@ -1654,8 +1691,14 @@ def _apply_task_assigned(
         # changes and newly filled workflow limits as well as control
         # boundaries. Advancing the delivery sequence gives the next
         # valid assignment a fresh key.
+        if fenced_by_fairness and state.legacy_budget_reviews:
+            # A different task's plan can also contradict the provisional
+            # global cursor. Never silently discard it and schedule it again.
+            state.legacy_budget_reviews[event_id] = task_id
         task.status_event_id = event_id
         return True
+    if ambiguous_budget:
+        state.legacy_budget_reviews[event_id] = task_id
     task.status = "assigned"
     task.retry_not_before = None
     task.status_event_id = event_id
@@ -1740,6 +1783,16 @@ def _apply_task_completed(
         or not _active_assignment_matches(state, task, ev, payload)
     ):
         return False
+    assignment_event_id = task.assignment_event_id
+    if assignment_event_id is not None and assignment_event_id in state.legacy_budget_reviews:
+        # Require explicit v2 evidence. A heartbeat, a start, usage alone
+        # or an unrelated/stale outcome cannot settle an uncertain delivery.
+        if (ev.get("caused_by") != assignment_event_id
+                or ev.get("correlation_id") != task.correlation_id
+                or payload.get("assignment_id") != task.assignment_id
+                or payload.get("worker_instance_id") != task.worker_instance_id):
+            return False
+        del state.legacy_budget_reviews[assignment_event_id]
     task.last_assignment_id = task.assignment_id
     _end_assignment_accounting(state, task, event_id)
     task.status = "completed"

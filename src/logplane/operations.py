@@ -31,7 +31,9 @@ class ProjectionLookupError(LookupError):
 
 def build_projection(events: Iterable[dict]) -> CoordinationProjection:
     """Rebuild the coordination projection from scratch."""
-    return replay_events(events)
+    state = replay_events(events)
+    state.require_resolved_budgets()
+    return state
 
 
 def retries_remaining(task: TaskRecord) -> Optional[int]:
