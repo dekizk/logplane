@@ -415,7 +415,7 @@ why they stopped in their exit status:
 | --- | --- |
 | 0 | it was asked to: Ctrl-C, or a replacement instance with the same name registered |
 | 75 | it could not reach the bus: the disconnect timeout ran out, or it could not read the log to check an incoming assignment |
-| 1 | of another failure: the bus refused a heartbeat or lifecycle write (a 4xx answer), an assignment could not be resolved safely, or an executor ignored cancellation after an [attempt timeout](#cancellation-and-deadlines) |
+| 1 | of another failure: the bus refused a heartbeat or lifecycle write (a 4xx answer), an assignment could not be resolved safely, or an executor or its hook [ignored cancellation](#cancellation-and-deadlines) |
 
 The second cause of 75 does not wait for the timeout and applies whether or
 not one is set: a worker that cannot verify an incoming assignment stops at
@@ -495,15 +495,23 @@ event timestamp is at or after the persisted deadline are likewise ignored by
 the PM projection. Executor timeouts and worker lease expiry remain separate
 retryable attempt failures—they are not task deadlines.
 
-The runtime arms a local timer from the persisted assignment deadline, and also
-follows cancellation, pause, workflow-pause, and supersession control events.
-It terminates
-subprocess adapters, invokes cooperative `cancel(assignment_id)` on in-process
-adapters that provide it, and suppresses late lifecycle output. This stops
-local execution at the cutoff even if PM reconciliation is temporarily down;
-the PM remains responsible for recording the authoritative terminal event.
-Python threads cannot be force-killed, so side effects must still be
-idempotent.
+The runtime enforces the assignment deadline locally and follows cancellation,
+pause, supersession and lease-expiry events. When an attempt loses ownership,
+the worker suppresses its late output immediately and asks the adapter to
+cancel. The PM remains responsible for recording the task's outcome.
+
+The worker gives both `execute()` and `cancel(assignment_id)` 10 seconds to
+return, even without an attempt timeout. If both return, the worker continues.
+If either gets stuck, the worker stops accepting work and retires with status
+1. It protects other running assignments with heartbeats during their bounded
+shutdown, then reports `agent.stopped` with `requested: false`. The revoked
+attempt gets no additional failure or retry charge. Other assignments held
+by the failed worker, including queued ones, follow the usual
+[lost-worker allowance](#bounded-retries-and-terminal-failure).
+
+Retiring the worker releases its lease, not the Python thread. A stuck
+in-process call can outlive the handoff and prevent process exit. Use a
+supervisor that can terminate the process and keep external effects idempotent.
 
 **Limiting one attempt.** A deadline bounds the whole task, and a worker's
 heartbeat says only that the worker process is alive, not that the agent is

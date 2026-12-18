@@ -118,7 +118,7 @@ Each fix should include a regression that fails on the previous behavior.
 - [x] Preserve a settled tool approval or denial when standing rules change.
 - [x] Enforce approval timeouts and cancellation, including what the CLI lists
   as pending.
-- [ ] Stop offering capacity held by a cancelled executor that has not exited.
+- [x] Stop offering capacity held by a cancelled executor that has not exited.
 - [ ] Prevent interruptions between model telemetry and usage accounting from
   silently omitting charges.
 - [ ] Use exact monetary arithmetic for budget totals and reservations.
