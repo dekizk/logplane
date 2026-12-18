@@ -39,9 +39,10 @@ from logplane.event_validation import (
     validate_event,
 )
 
-from logplane.approvals import approval_deadline
+from logplane.approvals import ApprovalHistory, approval_deadline, current_owner
 from logplane.artifacts import ArtifactError, collect_artifact_refs
 from logplane.legacy import check_legacy_environment
+from logplane.projection import PROJECTION_TOPICS
 from logplane.scheduling import DEFAULT_TASK_PRIORITY
 from logplane.telemetry import model_cost_usd
 from logplane.version import VERSION
@@ -553,6 +554,15 @@ def _require_own_assignment(
     return assignment
 
 
+def _advance_approval_history(conn: sqlite3.Connection, history: ApprovalHistory) -> None:
+    placeholders = ",".join("?" for _ in PROJECTION_TOPICS)
+    rows = conn.execute(
+        f"SELECT * FROM events WHERE id > ? AND topic IN ({placeholders}) ORDER BY id",
+        (history.cursor, *PROJECTION_TOPICS),
+    )
+    history.consume(row_to_dict(row) for row in rows)
+
+
 def _check_approval_references(
     conn: sqlite3.Connection,
     *,
@@ -561,6 +571,7 @@ def _check_approval_references(
     caused_by: Optional[int],
     payload: dict,
     timestamp: float,
+    history: Optional[ApprovalHistory],
 ) -> None:
     """Checks on approvals and decisions that need stored history.
 
@@ -568,6 +579,15 @@ def _check_approval_references(
     approval recorded under the requesting worker's own actor is refused here,
     at write time, so existing histories replay exactly as before.
     """
+    def require_active(source: sqlite3.Row, worker: str, call: dict, assignment_event_id: int) -> None:
+        if history is None or not current_owner(
+            history.state, task_id=call["task_id"], assignment_id=call["assignment_id"],
+            assignment_event_id=assignment_event_id, actor=worker,
+            worker_instance_id=call["worker_instance_id"],
+            correlation_id=source["correlation_id"], now=timestamp,
+        ):
+            raise EventValidationError("approval refused: its assignment is no longer active")
+
     if topic == "decision.made":
         assignment = _find_assignment(conn, payload.get("assignment_id"))
         if assignment is not None and json.loads(assignment["payload"]).get("assignee") == actor:
@@ -581,6 +601,7 @@ def _check_approval_references(
             raise EventValidationError(
                 "approval.requested must be caused by its task.assigned event"
             )
+        require_active(assignment, actor, payload, assignment["id"])
         return
     if topic == "approval.rule_applied":
         assignment = _require_own_assignment(
@@ -599,6 +620,7 @@ def _check_approval_references(
             raise EventValidationError(
                 "approval rules belong to a different workflow"
             )
+        require_active(assignment, actor, payload, assignment["id"])
         return
     if topic in {"approval.resolved", "approval.expired"}:
         request = conn.execute("SELECT * FROM events WHERE id = ?", (caused_by,)).fetchone()
@@ -633,6 +655,8 @@ def _check_approval_references(
         deadline = approval_deadline(request["ts"], requested)
         if topic == "approval.resolved" and deadline is not None and timestamp >= deadline:
             raise EventValidationError(f"approval request #{caused_by} has expired")
+        if topic == "approval.resolved":
+            require_active(request, request["actor"], requested, request["caused_by"])
 
 
 def _assert_idempotent_match(
@@ -885,6 +909,12 @@ def append_event(
     )
     requested_payload = dict(payload)
     with db() as conn:
+        history = None
+        if topic in ("approval.requested", "approval.rule_applied", "approval.resolved"):
+            # Build the prefix without holding the write lock. After acquiring
+            # it, catch up through any intervening revocation before accepting.
+            history = ApprovalHistory()
+            _advance_approval_history(conn, history)
         # Identity checks and all derived claims must observe the same serialized
         # write transaction as append (including concurrent explicit task IDs).
         conn.execute("BEGIN IMMEDIATE")
@@ -1050,10 +1080,12 @@ def append_event(
 
         # The deadline check and the recorded answer must use the same bus
         # timestamp, inside the transaction that serializes competing answers.
+        if history is not None:
+            _advance_approval_history(conn, history)
         timestamp = time.time()
         _check_approval_references(
             conn, topic=topic, actor=actor, caused_by=caused_by, payload=payload,
-            timestamp=timestamp,
+            timestamp=timestamp, history=history,
         )
         try:
             event_id = _insert_event(

@@ -203,8 +203,13 @@ logplane approvals --all --workflow CORRELATION_ID   # include answered and expi
 request is answered at most once. `approvals --all` shows an unanswered
 request as `expired` when its wait runs out, the gate stops waiting, or its
 attempt ends. A timed-out call can expire while its task is still running.
-An answer records the operator's decision, not proof the tool ran: the gate
-denies execution if stopped or if the answer reaches it too late.
+An answer records the operator's decision, not proof the tool ran. A live
+poll that returns after the wait expires cannot authorize execution.
+
+The wait limits how long a request can go unanswered. For example, if you
+approve one second into a five-second wait, a hook that rechecks the same
+call ten seconds later gets your original answer. The same attempt must
+still own the task, and the call ID, tool and input must match.
 
 Standing rules settle routine calls without you. They belong to one workflow.
 Each change replaces the rule set for **new** calls. It cannot settle a
@@ -252,9 +257,11 @@ What to know before relying on it:
   ([trust model](architecture.md#trust-model)), so this stops an agent from
   approving itself by mistake or through its own client; it does not stop a
   process that deliberately publishes under another name.
-- **Approvals never change ownership.** The PM does not replay approval events.
-  Cancelling, pausing or expiring the attempt still works as usual and ends
-  the wait.
+- **An approval does not transfer to a new worker or attempt.** The gate
+  checks ownership even for an earlier approval or a standing rule. A pause,
+  cancellation, supersession, task deadline or loss of the assignment stops
+  the old attempt from using it. A gap in heartbeats alone is not a recorded
+  lease expiry. The PM does not replay approval events.
 
 [Integrating agents](integration.md#asking-before-a-tool-call) shows how a
 worker asks.

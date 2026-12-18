@@ -110,9 +110,9 @@ Hermes notes also record credential-free coordination trials.
 
 ## v0.16.0 — reliability hardening (in progress)
 
-**Release on hold.** The combined review of `21bcb48` and the follow-up
-approval finding leave six cases to close before the candidate soak. The Copycheck
-pilot and overnight run follow the v0.16.0 release.
+**Release on hold.** Close the remaining combined-review items below before
+the candidate soak. The Copycheck pilot and overnight run follow the v0.16.0
+release.
 
 ### First pass — implemented, not release sign-off
 
@@ -146,11 +146,11 @@ real-agent trials.
 
 Add a failing regression for each case, then verify the fix on the combined branch.
 
-- [ ] **Fence every approval by current ownership.** Before returning an
+- [x] **Fence every approval by current ownership.** Before returning an
   allow from a rule, a human or a repeated check, verify the exact assignment
   and worker instance still own the task. Cover lease loss, reassignment,
   supersession, deadlines, completion, cancellation and pause.
-- [ ] **Preserve timely human answers on re-entry.** `wait_seconds` limits an
+- [x] **Preserve timely human answers on re-entry.** `wait_seconds` limits an
   unanswered request, not the lifetime of a settled decision. With a five-second
   wait, answer at +1s and recheck at +10s. For the same active attempt, call ID,
   tool and input, return the original allow or deny and event ID without a new
@@ -172,6 +172,12 @@ Add a failing regression for each case, then verify the fix on the combined bran
 - [ ] **Reject conflicting sizes across events.** A second size for an
   existing artifact digest must not enter history and break backup. Verify
   rollback, concurrent writes and restore; matching references still deduplicate.
+
+Local approval check: ten seconds after a request with a five-second wait,
+a fresh hook process returned the original human answer. After reassignment,
+the old hook was denied and only the new attempt could use a standing allow
+rule. The isolated bus recorded one request, one human answer and no expiry.
+This exercised the CLI and hook, not a live model.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 

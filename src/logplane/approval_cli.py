@@ -10,9 +10,8 @@ from typing import TextIO
 import httpx
 
 from logplane.approvals import (
-    ALLOW, DENY, approval_deadline, approvals_view, latest_rules, parse_rule,
+    ALLOW, DENY, approval_deadline, approvals_view, current_owner, latest_rules, parse_rule,
 )
-from logplane.projection import ACTIVE_TASK_STATUSES
 from logplane.topics import APPROVAL_TOPICS
 
 COMMANDS = frozenset({"approvals", "approve", "deny", "approval-rules"})
@@ -81,11 +80,14 @@ def _publish(args, intent: dict) -> dict:
     return _publish_event(args.url, args.token, intent)
 
 
-def _active(state, task, now) -> bool:
-    return (task is not None and task.assignment_id is not None
-            and task.status in ACTIVE_TASK_STATUSES
-            and not state.workflow_is_paused(task.correlation_id)
-            and (task.deadline_at is None or now < task.deadline_at))
+def _active(state, request, now) -> bool:
+    payload = request["payload"]
+    return current_owner(
+        state, task_id=payload["task_id"], assignment_id=payload["assignment_id"],
+        assignment_event_id=request["caused_by"], actor=request["actor"],
+        worker_instance_id=payload["worker_instance_id"],
+        correlation_id=request.get("correlation_id"), now=now,
+    )
 
 
 def _list(args, client, *, stdout, clock, render) -> int:
@@ -99,11 +101,13 @@ def _list(args, client, *, stdout, clock, render) -> int:
     state, head, _, _, _ = read_snapshot(client)
     events = list(client.iter_events(through_id=head, topics=sorted(APPROVAL_TOPICS)))
     now = clock()
-    active = {
-        task.assignment_id: task.task_id for task in state.tasks.values()
-        if _active(state, task, now)
-    }
-    rows = approvals_view(events, active_assignments=active, now=now)
+    active = {event["id"] for event in events if event["topic"] == "approval.requested"
+              and _active(state, event, now)}
+    rows = approvals_view(events, now=now)
+    for row in rows:
+        if row["status"] == "pending" and row["request_event_id"] not in active:
+            row["status"] = "expired"
+            row.pop("waiting_seconds", None)
     if args.workflow:
         rows = [row for row in rows if row["correlation_id"] == args.workflow]
     if not args.all:
@@ -197,8 +201,7 @@ def _resolve(args, client, *, stdout, stderr, clock, render) -> int:
             from logplane.operator_controls import read_snapshot
 
             state = read_snapshot(client)[0]
-            task = state.tasks.get(requested["task_id"])
-            if not _active(state, task, clock()) or task.assignment_id != requested["assignment_id"]:
+            if not _active(state, request, clock()):
                 print(
                     f"logplane: approval request #{args.request_event} has expired: its attempt "
                     "is no longer active. Nothing was recorded.",

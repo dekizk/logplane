@@ -335,9 +335,15 @@ denial instead of raising when the bus is unreachable or nobody answers in
 time. Pass the agent's own tool-call ID as `call_id` when it has one. Within
 an assignment, retries follow the original rule or human request, even after
 a rule change. Reusing the ID for a different tool or input is denied.
-Retrying a pending request does not restart its wait. For in-process adapters
-pass `should_stop=stop_event.is_set` to the gate so local cancellation wins
-even when an answer arrives in the same poll.
+Retrying a pending request does not restart its wait. A timely human answer
+keeps its original decision and event ID after `wait_seconds` passes. A poll
+that stalls past the deadline while waiting for an answer still fails closed.
+
+The gate checks the exact assignment event and worker instance again before
+returning an allow. For in-process adapters pass `should_stop=stop_event.is_set`
+so local cancellation also wins when an answer arrives in the same poll.
+An allow is not an atomic guarantee about a later external side effect; keep
+the tool's own duplicate-execution safeguards.
 
 Agents that run as a separate program use a hook instead.
 `logplane gate claude-hook` is a Claude Code `PreToolUse` command hook: the

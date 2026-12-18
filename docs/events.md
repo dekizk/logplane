@@ -175,8 +175,15 @@ changes task state or ownership.
 Both a resolution and an expiry reference the original request via `caused_by`.
 Only one can be recorded. A new answer must be timestamped **before** the
 request's `ts + wait_seconds`, even if no hook remains to publish the expiry.
+This limit applies to new answers, not to rereading a timely one.
 Requests without `wait_seconds` (including v0.15.x history) have no inferred
 timeout. Upgrade the bus before workers that publish the new request field.
+
+The bus checks the current assignment and worker instance in the same write
+transaction as a new request, rule application or human answer. A worker can
+still close an unanswered request with `approval.expired` after losing the
+assignment. An identical retry can return an old receipt; the gate checks
+ownership again before using any receipt to allow a call.
 
 Telemetry topics are also validated and deliberately excluded from PM replay:
 
