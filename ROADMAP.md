@@ -110,7 +110,11 @@ Hermes notes also record credential-free coordination trials.
 
 ## v0.16.0 — reliability hardening (in progress)
 
-Each fix should include a regression that fails on the previous behavior.
+**Release on hold.** The combined review of `21bcb48` and the follow-up
+approval finding leave six cases to close before the candidate soak. The Copycheck
+pilot and overnight run follow the v0.16.0 release.
+
+### First pass — implemented, not release sign-off
 
 - [x] Recover a decision request, terminal failure, or dependency failure when
   a task pause wins the race with publication. Verify repeated pauses, replay,
@@ -121,15 +125,14 @@ Each fix should include a regression that fails on the previous behavior.
 - [x] Stop offering capacity held by a cancelled executor that has not exited.
 - [x] Prevent interruptions between model telemetry and usage accounting from
   silently omitting charges.
-- [x] Use exact monetary arithmetic for budget totals and reservations.
+- [x] Use exact monetary arithmetic for new budget decisions.
 - [x] Distinguish ordinary file checksums from artifact references without
   losing referenced files during backup or restore.
 - [x] Verify the integration guide against the installed package and update
   outdated compatibility guidance.
-- [ ] Run the full release checks and targeted failure trials on the combined
-  changes before the mixed-agent pilot.
 
-Local package check: the same development wheel built from the source
+Local evidence at `21bcb48`: 767 tests passed, with one existing dependency
+warning. The same development wheel built from the source
 distribution passed the [installed-package checks](COMPATIBILITY.md#running-the-release-checks)
 on macOS with CPython 3.13 and 3.14, and with CPython 3.11 at the direct
 dependency minimums. The [Python walkthrough](docs/integration.md#run-a-python-worker)
@@ -138,6 +141,68 @@ from the archive also completed one task each against the installed wheel.
 These credential-free checks used the branch before the version bump;
 repeat them on the release build. They do not replace the newcomer or
 real-agent trials.
+
+### Combined review — corrections before the candidate
+
+Add a failing regression for each case, then verify the fix on the combined branch.
+
+- [ ] **Fence every approval by current ownership.** Before returning an
+  allow from a rule, a human or a repeated check, verify the exact assignment
+  and worker instance still own the task. Cover lease loss, reassignment,
+  supersession, deadlines, completion, cancellation and pause.
+- [ ] **Preserve timely human answers on re-entry.** `wait_seconds` limits an
+  unanswered request, not the lifetime of a settled decision. With a five-second
+  wait, answer at +1s and recheck at +10s. For the same active attempt, call ID,
+  tool and input, return the original allow or deny and event ID without a new
+  expiry. Still deny a late live poll, an expired request or changed input.
+- [ ] **Protect legacy budget replay across Python versions.** Reproduce the
+  seven $0.10 completions under a $0.70 cap written on Python 3.11 and read on
+  3.13. Preserve the historical admission decision or stop for explicit review
+  if ambiguous. Never automatically reassign completed work.
+- [ ] **Keep invalid results local to the task.** A rejected artifact shape
+  should produce one permanent attempt failure, not a worker shutdown and
+  repeated execution on replacement workers. Check with zero retries.
+- [ ] **Handle null cost fields.** Check `cost_usd`, `reported_cost_usd`, then
+  `estimated_cost_usd`. Skip missing or null fields, preserve zero and treat an
+  invalid non-null value as unreported rather than falling through. Verify
+  receipts, summaries and admission with a null primary and a $0.05 estimate.
+  Clarify the [upgrade guidance](RECOVERY.md#upgrading-model-usage-accounting):
+  a v0.15.1 sink can retry a differing receipt for reported-only cost and get
+  HTTP 409; the original charge must remain recorded exactly once.
+- [ ] **Reject conflicting sizes across events.** A second size for an
+  existing artifact digest must not enter history and break backup. Verify
+  rollback, concurrent writes and restore; matching references still deduplicate.
+
+### Before publishing v0.16.0 — overnight reliability soak
+
+- [ ] Update version metadata and release notes, freeze the candidate commit,
+  then run the [release checks](COMPATIBILITY.md#running-the-release-checks)
+  and CI against that candidate. Do not push a version tag yet.
+- [ ] Run targeted interruption, approval, budget, replay and backup/restore
+  trials separately. Intentional worker losses would invalidate the clean
+  soak's no-expiry check.
+- [ ] Run the [eight-hour stand-in soak](docs/testing.md#one-off-trials) on
+  that candidate: 1,022 tasks, four single-slot workers, no model calls.
+  Require all five checks to pass, including one execution per task, correct
+  dependencies and totals, and no expired, failed or blocked tasks.
+- [ ] Record the commit, command, environment, summary and timings alongside
+  the [v0.15.1 baseline](benchmarks/PLANNING_RESULTS.md#overnight-soak-on-real-hardware-2026-12-02).
+  Review the evidence before merging and tagging. A version tag triggers the
+  [publication workflow](.github/workflows/publish.yml).
+
+### After v0.16.0 — Copycheck pilot and overnight run
+
+- [ ] Rehearse the separate Copycheck workflow against the released package.
+  Confirm model IDs, allowed actions and spending approval before live work.
+- [ ] Run the short pilot: Hermes proposes the scanner and Claude Code the HTML
+  renderer in parallel. The current launcher allows 15 minutes, not a full
+  night. Review the proposals before running tests or integrating them.
+- [ ] Prepare and separately approve the overnight workload, duration, budget
+  and stop conditions. Add independent validation with Codex; keep any Inkling
+  image comparison optional and separate from byte-for-byte verification.
+- [ ] Run the mixed-agent workflow and record fixture results, handoffs,
+  recovery, approvals, duplicate effects, actual reported usage and any gaps.
+  Use that evidence for the [remaining v1.0 gates](#remaining-v10-gates).
 
 ## Completed release step — v0.8
 
@@ -809,8 +874,8 @@ changing runtime requirements.
   add fixtures before promising any further direct-upgrade source versions.
 - [ ] Record an unaided newcomer install/connect/inspect/intervene trial.
 - [ ] Verify another genuine agent integration through the public contract.
-- [ ] Gather longer genuine-agent evidence with an agreed workload, authority,
-  duration, and spend cap; keep missing usage and external effects explicit.
+- [ ] Review the [Copycheck pilot and overnight run](#after-v0160--copycheck-pilot-and-overnight-run)
+  for sustained real-agent evidence, including missing usage and external effects.
 - [ ] Recheck the release requirements below before promoting to v1.0.
 
 ## v1.0 — stable local agent control plane
