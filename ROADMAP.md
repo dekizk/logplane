@@ -195,7 +195,9 @@ and invalid UTF-8 each produced one permanent `invalid_executor_output`
 failure. The valid task after each completed on the same instance. No lease
 expired and no rejected result entered the log. A subprocess adapter and a
 mock HTTP adapter also failed the malformed result once with five retries
-available.
+available. In a follow-up HTTP encoding check, invalid text in each of the
+four outcome types produced a single permanent failure. The adapter probe
+rejected all four before publication.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 

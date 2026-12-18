@@ -442,20 +442,6 @@ class Completed:
         )
 
 
-def completion_result(outcome: Completed) -> dict[str, Any]:
-    """Prepare the JSON the bus will see, including nested objects and arrays."""
-    result = mutable_json(outcome.result)
-    collect_artifact_refs(result, {})
-    # The inline size check uses ASCII escapes, which can mask lone
-    # surrogates that the HTTP client's UTF-8 request encoder will reject.
-    try:
-        outcome.summary.encode("utf-8")
-        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError("executor summary and result must be valid UTF-8") from exc
-    return result
-
-
 @dataclass(frozen=True)
 class Blocked:
     reason: str
@@ -521,6 +507,35 @@ def ensure_outcome(value: object) -> Outcome:
             "or PermanentFailure"
         )
     return value
+
+
+def outcome_to_dict(outcome: Outcome) -> dict[str, Any]:
+    """Prepare the same validated JSON fields for adapter probes and workers."""
+    payload: dict[str, Any]
+    if isinstance(outcome, Completed):
+        result = mutable_json(outcome.result)
+        collect_artifact_refs(result, {})
+        payload = {"status": "completed", "summary": outcome.summary, "result": result}
+    elif isinstance(outcome, Blocked):
+        payload = {"status": "blocked", "reason": outcome.reason}
+    elif isinstance(outcome, (RetryableFailure, PermanentFailure)):
+        payload = {
+            "status": "retryable_failure" if isinstance(outcome, RetryableFailure) else "permanent_failure",
+            "code": outcome.code,
+            "reason": outcome.reason,
+        }
+        if isinstance(outcome, RetryableFailure) and outcome.retry_after_seconds is not None:
+            payload["retry_after_seconds"] = outcome.retry_after_seconds
+    else:
+        raise TypeError("unsupported outcome")
+
+    # An ASCII-escaped JSON string can hide lone surrogates that the HTTP
+    # client would reject before it even sent the lifecycle event.
+    try:
+        json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("executor outcome must be valid UTF-8") from exc
+    return payload
 
 
 def outcome_from_dict(value: object) -> Outcome:

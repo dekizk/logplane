@@ -24,9 +24,9 @@ from logplane.executors import (
     Outcome,
     PermanentFailure,
     RetryableFailure,
-    completion_result,
     ensure_outcome,
     json_size,
+    outcome_to_dict,
 )
 from logplane.limits import MAX_INLINE_DEPENDENCY_BYTES, MAX_INLINE_RESULT_BYTES
 from logplane.projection import PMState, PROJECTION_TOPICS, apply_event
@@ -996,34 +996,35 @@ class WorkerRuntime:
                     # whatever the cancelled executor handed back.
                     outcome = self._attempt_timeout_outcome()
 
+            if isinstance(outcome, Completed) and json_size(outcome.result) > MAX_INLINE_RESULT_BYTES:
+                outcome = PermanentFailure(
+                    "result_too_large",
+                    "executor result exceeds the inline coordination limit",
+                )
+
+            # Validate before any write, including block reasons and failure
+            # codes. A refused lifecycle write is still a worker-level error.
+            try:
+                fields = outcome_to_dict(outcome)
+            except ValueError as exc:
+                self._publish_attempt_failed(
+                    assignment, lifecycle,
+                    PermanentFailure("invalid_executor_output", f"invalid result: {exc}"),
+                )
+                return
+
             if isinstance(outcome, Completed):
-                if json_size(outcome.result) > MAX_INLINE_RESULT_BYTES:
-                    outcome = PermanentFailure(
-                        "result_too_large",
-                        "executor result exceeds the inline coordination limit",
-                    )
-                else:
-                    # Invalid adapter data is a permanent failure of this
-                    # attempt, not a refused lifecycle write or a lost worker.
-                    try:
-                        result = completion_result(outcome)
-                    except ValueError as exc:
-                        self._publish_attempt_failed(
-                            assignment, lifecycle,
-                            PermanentFailure("invalid_executor_output", f"invalid result: {exc}"),
-                        )
-                        return
-                    payload = {**lifecycle, "summary": outcome.summary}
-                    if result:
-                        payload["result"] = result
-                    self._publish_while_owned(
-                        assignment_id,
-                        "task.completed",
-                        payload,
-                        caused_by=assignment.assignment_event_id,
-                        idempotency_key=f"completed:{assignment_id}",
-                    )
-                    return
+                payload = {**lifecycle, "summary": outcome.summary}
+                if fields["result"]:
+                    payload["result"] = fields["result"]
+                self._publish_while_owned(
+                    assignment_id,
+                    "task.completed",
+                    payload,
+                    caused_by=assignment.assignment_event_id,
+                    idempotency_key=f"completed:{assignment_id}",
+                )
+                return
 
             if isinstance(outcome, Blocked):
                 self._publish_while_owned(

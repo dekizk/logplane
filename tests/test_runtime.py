@@ -178,14 +178,23 @@ class RuntimeOutcomeTests(RuntimeTestCase):
         self.assertEqual("result_too_large", failure["failure_code"])
         self.assertFalse(failure["retryable"])
 
-    def test_unencodable_completion_never_reaches_the_http_client(self):
-        for outcome in (Completed("bad\ud800"), Completed("ok", {"items": ["bad\ud800"]})):
+    def test_unencodable_outcomes_never_reach_the_http_client(self):
+        bad = "private\ud800"
+        for outcome in (
+            Completed(bad), Completed("ok", {"items": [bad]}), Blocked(bad),
+            RetryableFailure(bad, "busy", retry_after_seconds=10),
+            RetryableFailure("busy", bad), PermanentFailure(bad, "stop"),
+            PermanentFailure("invalid", bad),
+        ):
             with self.subTest(outcome=outcome):
-                bus = self.run_outcome(outcome)
+                bus = self.run_outcome(outcome, unexpected_exceptions_retryable=True)
                 failure = bus.published[-1]
                 self.assertEqual("task.attempt_failed", failure["topic"])
                 self.assertEqual("invalid_executor_output", failure["payload"]["failure_code"])
                 self.assertIn("UTF-8", failure["payload"]["reason"])
+                self.assertFalse(failure["payload"]["retryable"])
+                self.assertNotIn("retry_after_seconds", failure["payload"])
+                self.assertNotIn("private", str(failure))
 
     def test_unexpected_exception_policy_is_explicit(self):
         class Broken:

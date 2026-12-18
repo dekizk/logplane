@@ -183,6 +183,18 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual("outcome validation", failure.name)
         self.assertIn("file_sha256", failure.detail)
 
+    def test_probe_rejects_unencodable_block_and_failure_text(self):
+        bad = "private\ud800"
+        for outcome in (logplane.Blocked(bad), RetryableFailure(bad, "busy"),
+                        PermanentFailure("invalid", bad)):
+            with self.subTest(outcome=outcome):
+                report = check_executor(PythonAgentAdapter(lambda _: outcome))
+                self.assertFalse(report.ok)
+                failure, = [check for check in report.checks if check.required and not check.ok]
+                self.assertEqual("outcome validation", failure.name)
+                self.assertIn("UTF-8", failure.detail)
+                self.assertNotIn("private", failure.detail)
+
     def test_configured_cli_uses_protocol_v1(self):
         code = (
             "import json,sys; request=json.load(sys.stdin); "

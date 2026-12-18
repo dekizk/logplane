@@ -115,8 +115,9 @@ and return a typed outcome without performing external side effects. The check
 does not require a running bus or PM. A complete copyable implementation lives
 in `examples/python_agent/`.
 
-For a `Completed` outcome, the probe and worker check the summary and result
-for valid UTF-8 and inspect nested [artifact references](../RECOVERY.md#file-checksums-and-stored-artifacts).
+The probe and worker check all outcome text for valid UTF-8, including
+blocking reasons and failure codes. For a `Completed` result, they also
+inspect nested [artifact references](../RECOVERY.md#file-checksums-and-stored-artifacts).
 Use `{"file": "notes.txt", "sha256": "..."}` with a lowercase SHA-256 digest
 for a file inventory, or `file_sha256` for a standalone checksum. A bare
 `{"sha256": "..."}` is ambiguous and fails the check. The probe checks only

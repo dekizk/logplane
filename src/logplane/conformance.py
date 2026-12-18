@@ -8,14 +8,11 @@ from typing import Optional
 from logplane.executor_protocol import CURRENT_PROTOCOL_VERSION, outcome_message, parse_outcome_message
 from logplane.executors import (
     AssignmentContext,
-    Blocked,
     Completed,
     OUTCOME_TYPES,
-    PermanentFailure,
-    RetryableFailure,
-    completion_result,
     json_size,
     outcome_from_dict,
+    outcome_to_dict,
 )
 from logplane.limits import MAX_INLINE_RESULT_BYTES
 
@@ -108,7 +105,7 @@ def check_executor(executor, *, close: bool = True) -> ConformanceReport:
             )
         )
         if isinstance(outcome, OUTCOME_TYPES):
-            payload = _outcome_payload(outcome)
+            payload = outcome_to_dict(outcome)
             decoded = outcome_from_dict(
                 parse_outcome_message(
                     outcome_message(payload, CURRENT_PROTOCOL_VERSION),
@@ -179,32 +176,3 @@ def check_executor(executor, *, close: bool = True) -> ConformanceReport:
         tuple(checks),
         outcome.__class__.__name__ if isinstance(outcome, OUTCOME_TYPES) else None,
     )
-
-
-def _outcome_payload(outcome) -> dict:
-    if isinstance(outcome, Completed):
-        return {
-            "status": "completed",
-            "summary": outcome.summary,
-            "result": completion_result(outcome),
-        }
-    if isinstance(outcome, Blocked):
-        return {"status": "blocked", "reason": outcome.reason}
-    if isinstance(outcome, RetryableFailure):
-        return {
-            "status": "retryable_failure",
-            "code": outcome.code,
-            "reason": outcome.reason,
-            **(
-                {"retry_after_seconds": outcome.retry_after_seconds}
-                if outcome.retry_after_seconds is not None
-                else {}
-            ),
-        }
-    if isinstance(outcome, PermanentFailure):
-        return {
-            "status": "permanent_failure",
-            "code": outcome.code,
-            "reason": outcome.reason,
-        }
-    raise TypeError("unsupported outcome")
