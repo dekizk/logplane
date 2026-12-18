@@ -124,10 +124,20 @@ Each fix should include a regression that fails on the previous behavior.
 - [x] Use exact monetary arithmetic for budget totals and reservations.
 - [x] Distinguish ordinary file checksums from artifact references without
   losing referenced files during backup or restore.
-- [ ] Verify the integration guide against the installed package and update
+- [x] Verify the integration guide against the installed package and update
   outdated compatibility guidance.
 - [ ] Run the full release checks and targeted failure trials on the combined
   changes before the mixed-agent pilot.
+
+Local package check: the same development wheel built from the source
+distribution passed the [installed-package checks](COMPATIBILITY.md#running-the-release-checks)
+on macOS with CPython 3.13 and 3.14, and with CPython 3.11 at the direct
+dependency minimums. The [Python walkthrough](docs/integration.md#run-a-python-worker)
+returned `4 words` in each environment. The Python, CLI and HTTP examples
+from the archive also completed one task each against the installed wheel.
+These credential-free checks used the branch before the version bump;
+repeat them on the release build. They do not replace the newcomer or
+real-agent trials.
 
 ## Completed release step — v0.8
 
@@ -180,24 +190,9 @@ not merely repeat its status.
 
 ### Installation and first-run experience
 
-v0.8 establishes an editable-install console command for operator visibility.
-The fuller published-package path remains the target:
-
-```text
-pip install logplane
-logplane init
-logplane doctor
-logplane serve
-```
-
-At v0.8, publishing to PyPI plus the `init` and `serve` convenience commands
-remained v0.9 onboarding work. v0.9 now implements and package-tests those
-commands; publishing the reviewed release to PyPI remains a release action.
-Before v0.9, a checkout used `python -m pip install -e .`,
-`python -m uvicorn bus:app`, `python -m pm_agent`, and `python -m worker`.
-Configuration, errors, and the read-only command surface are designed together
-so a user need not understand SQLite, SSE, reducer internals, or four identity
-fields before completing the first example.
+v0.8 introduced the editable-install console command. v0.9 added local
+onboarding and v0.13 brought the renamed package to PyPI. See the
+[current installation guide](README.md#install) for the supported commands.
 
 ### v0.8 acceptance criteria
 
@@ -796,17 +791,16 @@ decision and remaining v1.0 gates below are not implied complete.
   do not imply coverage of older or untested intervening releases.
 - [x] Verify distribution contents, run regressions and recheck this list.
 
-GitHub source installations remain the trial path. PyPI publication and the
-v1.0 release itself are not authorized or implied by these decisions.
+This checkpoint used source installations and preceded the v0.13 PyPI
+release. The license and upgrade decisions did not declare v1.0 ready.
 
 Locally rechecked: 324 tests passed (one existing dependency warning). The
 source archive contains LICENSE and CONTRIBUTORS.md; the installed wheel
 declares MIT, lists deki as author, and includes a byte-identical copyright/
 license notice. Its upgrade and live operator checks also passed. Evidence:
 `outputs/agent-bus-trials/readiness-mit-license` in the Codex task workspace.
-Build tooling now requires setuptools 77.0.3+ for standard license metadata;
-runtime requirements and the version are unchanged. These local changes await
-review/commit and remote CI; no release tag or package publication was changed.
+That change required setuptools 77.0.3+ for standard license metadata without
+changing runtime requirements.
 
 ### Remaining v1.0 gates
 

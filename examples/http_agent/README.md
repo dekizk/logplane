@@ -6,7 +6,8 @@ It also exposes deliberately visible observations for normal completion, a
 retry after an HTTP 503, retry-stable effect identity, and cooperative
 cancellation.
 
-From the repository root, start the example agent:
+From the repository root, with the [editable install](../../README.md#install)
+active, start the example agent:
 
 ```sh
 python -m uvicorn examples.http_agent.agent:app \
@@ -16,9 +17,7 @@ python -m uvicorn examples.http_agent.agent:app \
 ```
 
 Run this from the repository root. When launching from another directory, set
-`--app-dir` to the absolute path of the logplane checkout. During editable
-development, rerun `python -m pip install -e .` after adding a new top-level
-module so console entry points can import it.
+`--app-dir` to the absolute path of the Logplane checkout.
 
 In another terminal, verify its contract without a bus or PM:
 
@@ -26,10 +25,19 @@ In another terminal, verify its contract without a bus or PM:
 logplane adapter check --config examples/http_agent/adapter.json
 ```
 
-With the bus and PM running, connect it as a controlled worker:
+Leave the HTTP agent running. Run `logplane init` once from the repository
+root, then start `logplane up`. From another terminal with the same environment
+active, connect the service as a controlled worker:
 
 ```sh
 logplane adapter run examples/http_agent/adapter.json
+```
+
+From a separate terminal in the same directory:
+
+```sh
+logplane submit "Check the HTTP adapter" --capability http-example
+logplane tasks
 ```
 
 Tasks requiring `http-example` may set `context.trial_mode` to `normal`,

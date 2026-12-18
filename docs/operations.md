@@ -4,15 +4,22 @@ Submitting, inspecting, and steering work from the CLI: finding work, human deci
 
 ## Connecting to the bus
 
-Every command finds the bus the same way: an explicit `--url` first, then
-`logplane.local.json` in the current directory, then `LOGPLANE_URL`, and
-finally the loopback default. Intervention commands also accept `--config`. If
+The inspection commands (`task`, `workflow`, `doctor` and related views) try
+an explicit `--url` first, then `logplane.local.json` in the current directory,
+then `LOGPLANE_URL`, and finally `http://127.0.0.1:8765`. Intervention commands
+such as `decide` and `cancel` also accept `--config`. If
 the local file and the environment disagree, the CLI stops with both values
 instead of silently connecting to the wrong bus; unset `LOGPLANE_URL` or pass
 `--url` deliberately. `LOGPLANE_TOKEN` and `LOGPLANE_WORKER_LEASE_SECONDS`
 remain environment defaults, with `--token` and `--lease-seconds` available for
 one invocation. Persistent warnings from `logplane doctor` usually mean the
 PM, worker, or bus is not using the same URL.
+
+Local commands such as `up`, `submit`, `demo-worker`, `pause` and `policy`
+read `logplane.local.json` directly. Run them in the directory where you ran
+`logplane init` or pass `--config PATH`. For `adapter run`, the positional
+file describes the adapter and `--local-config PATH` selects the bus.
+An `adapter check` probe needs no bus.
 
 `logplane up` runs the bus and the PM as two child processes from one
 command, writes their logs to `logs/` beside the database (`.logplane/logs/`

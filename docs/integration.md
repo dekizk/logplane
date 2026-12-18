@@ -1,14 +1,88 @@
 # Integrating agents
 
-Connecting existing agents as workers, the adapter safety contract, telemetry, and adopting logplane alongside an existing system. Copyable examples live in [`examples/`](../examples/README.md); they come from the source checkout (or the source distribution), not from installing the wheel alone.
+The [Python walkthrough](#run-a-python-worker) below needs only the installed
+`logplane` package. Use the [CLI](#subprocess-agents) or [HTTP](#http-agents)
+adapter if your agent already runs as a separate process. The optional
+[examples directory](../examples/README.md) ships in the source distribution
+and repository, not the wheel.
 
 ## Integrating an existing agent
 
-Application code should import the supported integration surface from
-`logplane`. Flat modules remain available for compatibility, but are internal
-building blocks rather than the preferred long-term import path. The public
-package includes assignment/outcome types, `WorkerRuntime`, Python/CLI/HTTP
-adapters, adoption helpers, telemetry hooks, and artifact-reference validation.
+Import supported SDK names from `logplane`, `logplane.adapters` or
+`logplane.protocol`. The old flat modules were removed in v0.13.0. See the
+[compatibility policy](../COMPATIBILITY.md#versioned-surfaces) for the public
+contract and the identifiers that still use the old name.
+
+### Run a Python worker
+
+With the [package installed](../README.md#install), save this as
+`word_worker.py` in the directory where you ran `logplane init`. It counts
+words locally, without a model or credentials.
+
+```python
+# word_worker.py
+import os
+
+from logplane import BusClient, Completed, PermanentFailure, PythonAgentAdapter, WorkerRuntime
+
+
+class WordCounter:
+    def run(self, assignment):
+        if assignment.context.get("agent_bus_conformance_probe"):
+            return Completed("Probe passed")
+        text = assignment.context.get("text")
+        if not isinstance(text, str):
+            return PermanentFailure("missing_text", "Pass a string in context.text")
+        count = len(text.split())
+        return Completed(f"{count} words", {"words": count})
+
+
+if __name__ == "__main__":
+    url = os.environ.get("LOGPLANE_URL", "http://127.0.0.1:8765")
+    with BusClient(url, actor="word-counter") as bus:
+        worker = WorkerRuntime(
+            bus, name=bus.actor, executor=PythonAgentAdapter(WordCounter()),
+            capabilities=["word-count"],
+        )
+        worker.run()
+        raise SystemExit(worker.exit_code)
+```
+
+Activate the same virtual environment in each terminal. First check the
+adapter without starting a bus. The check imports the file, so keep startup
+inside the `__main__` guard and handle the probe before any external work.
+
+```sh
+logplane adapter check --python-target word_worker:WordCounter
+```
+
+Expect `Adapter: PASS`. Then use three terminals in the same directory:
+
+1. Run `logplane up` unless your bus and coordinator are already running.
+2. Run `python word_worker.py` and leave it running.
+3. Submit and inspect the task:
+
+```sh
+logplane submit "Count words" --capability word-count --context '{"text":"durable logs survive restarts"}'
+logplane tasks
+```
+
+Use the task number printed by `submit`. For example, if it printed task 1,
+`logplane task 1` should show `State: completed` and `Result: 4 words`.
+If the task stays open, run `logplane explain 1` with that same number. The
+capability keeps a generic demo worker from taking this task.
+
+The Python client uses the URL you give it, not the CLI's config file. If
+you changed the host or port, set `LOGPLANE_URL` in terminal 2 to the URL
+printed by `logplane up`. To stop, press Ctrl-C in the worker terminal,
+then in the `up` terminal.
+
+### Wrap your own agent
+
+Replace the word-counting logic with your agent's call. Pass
+`assignment.effect_id("operation-name")` to the receiving system for any
+irreversible operation; see the [adapter safety contract](#adapter-safety-contract).
+Use your own module and class name with `--python-target`.
 
 Executors receive one immutable `AssignmentContext` and return exactly one of
 `Completed`, `Blocked`, `RetryableFailure`, or `PermanentFailure`. The runtime
@@ -31,38 +105,7 @@ upstream `task_id`, immutable `completion_event_id`, summary, and structured
 result. Executors consume this field directly; publishers do not copy upstream
 results into downstream context.
 
-An existing Python agent with a `run()` method can be wrapped without teaching
-it about the bus:
-
-```python
-from logplane import BusClient, Completed, PythonAgentAdapter, WorkerRuntime
-
-class ExistingAgent:
-    def run(self, assignment):
-        result = do_existing_work(
-            goal=assignment.goal,
-            context=assignment.context,
-            idempotency_key=assignment.effect_id("do-existing-work"),
-        )
-        return Completed("agent finished", {"result_ref": result.ref})
-
-bus = BusClient("http://127.0.0.1:8765", actor="existing-agent")
-WorkerRuntime(
-    bus,
-    name="existing-agent",
-    executor=PythonAgentAdapter(ExistingAgent()),
-    capacity=2,
-    capabilities=["python"],
-).run()
-```
-
-Before connecting it to a live bus, run the contract probe:
-
-```sh
-logplane adapter check --python-target my_package.agent:ExistingAgent
-# For a deliberately slower trusted probe:
-logplane adapter check --python-target my_package.agent:ExistingAgent --timeout 60
-```
+### Adapter checks
 
 The target may be a zero-argument class, an object with `run(assignment)`, or a
 callable in an installed package or a module beneath the command's current
@@ -72,7 +115,8 @@ and return a typed outcome without performing external side effects. The check
 does not require a running bus or PM. A complete copyable implementation lives
 in `examples/python_agent/`.
 
-Each check runs in a fresh process with a 30-second total timeout (`--timeout` to change it). **This is not a sandbox or a side-effect guarantee:** use trusted targets, and an OS sandbox when stronger containment is needed.
+The check imports and runs your code. **Only probe trusted targets.** It
+times out after 30 seconds by default; use `--timeout 60` for a slower probe.
 
 <details>
 <summary>Timeout, exit status, and cleanup details</summary>
@@ -115,8 +159,11 @@ When a failure has a known recovery time, say so, and Logplane holds the retry
 until then instead of retrying at once:
 
 ```python
-return RetryableFailure("usage_limit", "limit resets at 14:50",
-                        retry_after_seconds=2400)
+from logplane import RetryableFailure
+
+# Return this outcome from run() when the provider asks you to wait.
+failure = RetryableFailure("usage_limit", "limit resets at 14:50",
+                           retry_after_seconds=2400)
 ```
 
 CLI and HTTP agents put the same optional `retry_after_seconds` in a
@@ -124,11 +171,17 @@ CLI and HTTP agents put the same optional `retry_after_seconds` in a
 
 ### Subprocess agents
 
-The configured CLI adapter uses protocol v1. It sends one strict envelope on
-stdin and expects one envelope on stdout:
+The configured CLI adapter sends one protocol-v1 JSON object on stdin and
+expects one JSON object on stdout. Here is a request with the assignment
+body abbreviated:
 
 ```json
 {"protocol":{"name":"agent-bus.executor","version":1,"supported_versions":[1]},"assignment":{}}
+```
+
+And the corresponding response:
+
+```json
 {"protocol":{"name":"agent-bus.executor","version":1},"outcome":{"status":"completed","summary":"done","result":{}}}
 ```
 
@@ -138,7 +191,9 @@ additional future version numbers they do not yet implement rather than
 rejecting an otherwise valid v1 message. Automatic version selection or
 downgrade is not supported.
 
-Use a checked-in, credential-free configuration to describe the process:
+Save the following as `adapter.json` and replace `my-agent --json` with your
+protocol-aware command. Each argument is a separate string. For a working
+example from a checkout, use [the CLI agent](../examples/cli_agent/README.md).
 
 ```json
 {
@@ -158,6 +213,11 @@ logplane adapter check --config adapter.json
 logplane adapter run adapter.json
 ```
 
+`check` needs only the adapter configuration. `run` also needs a running
+bus and coordinator. It reads `logplane.local.json` in the current directory
+unless you pass `--local-config PATH`. Submit with `--capability review`
+to target this worker.
+
 Exit code `75` maps to a retryable process failure; other non-zero exits map to
 permanent failure. Input, stdout, and stderr are size-limited. Timeouts are
 retryable, and the timeout covers delivering the assignment on stdin as well
@@ -169,30 +229,26 @@ used.
 On POSIX the command runs in its own session, and whenever an attempt ends
 (normal exit, timeout, cancellation, oversized output, worker shutdown) its
 whole process group is stopped: `SIGTERM`, then `SIGKILL` a second later. A
-process the command started therefore does not outlive the attempt, so do not
-rely on the command to leave a background service running. Because the
-command is no longer in the worker's own process group, a Ctrl-C in the
+child that leaves the group can survive. Do not rely on the command to leave
+a background service running. Because the command is no longer in the
+worker's own process group, a Ctrl-C in the
 terminal reaches it through the worker's shutdown rather than directly; a
-worker killed with `SIGKILL` cannot clean up and may leave it running. On
-Windows only the command itself is stopped. `logplane adapter check` is the
-one exception: its probe process and everything under it already form a
+worker killed with `SIGKILL` cannot clean up and may leave it running.
+`logplane adapter check` is the one exception: its probe process and
+everything under it already form a
 single group that the check stops as a whole, so there the command stays in
 that group.
 
 In-process Python threads cannot be force-killed safely. Such agents should
 pass `assignment.effect_id(...)` as an idempotency key that the receiving system
-enforces. If
-the wrapped object exposes `cancel(assignment_id)` or `close()`,
+enforces. If the wrapped object exposes `cancel(assignment_id)` or `close()`,
 `PythonAgentAdapter` forwards those lifecycle calls. An in-process agent has
 no time limit unless you give it one: see
 [limiting one attempt](operations.md#cancellation-and-deadlines) for the
 worker's `attempt_timeout_seconds`, and why a working `cancel` matters to it.
 
-The legacy unversioned `SubprocessExecutor` input remains readable for existing
-v0.4 integrations. New configuration files accept only protocol v1, so later
-wire changes can be negotiated rather than silently misparsed. See
-`examples/cli_agent/` for the smallest working implementation and
-`examples/hermes/` for a real agent integration.
+Legacy unversioned input remains readable for existing v0.4 integrations.
+New configuration files accept only protocol v1.
 
 ### HTTP agents
 
@@ -226,7 +282,7 @@ A `Retry-After` header given in seconds on a retryable status delays the next
 attempt by that long; the date form is ignored.
 Cancellation delivery is best-effort. The runtime's ownership fence remains
 authoritative and suppresses late output even if a remote agent cannot stop.
-The copyable loopback implementation in `examples/http_agent/` includes a
+The [loopback example](../examples/http_agent/README.md) includes a
 credential-free adapter configuration, standalone conformance check, visible
 retry/effect observations, cooperative cancellation, automated regression
 coverage, and its recorded live trial evidence.
@@ -265,17 +321,14 @@ running:
 ```python
 from logplane.approvals import ApprovalGate
 
-class ExistingAgent:
-    def __init__(self, bus):
-        self.bus = bus  # the worker's own BusClient
-
-    def run(self, assignment):
-        gate = ApprovalGate.for_assignment(self.bus, assignment, wait_seconds=1800)
-        answer = gate.check("Bash", {"command": "git push origin main"})
-        if not answer.allowed:
-            return Blocked(f"push was not approved: {answer.reason}")
-        ...
+def may_push(bus, assignment, tool_call_id):
+    gate = ApprovalGate.for_assignment(bus, assignment, wait_seconds=1800)
+    answer = gate.check("Bash", {"command": "git push origin main"}, call_id=tool_call_id)
+    return answer.allowed
 ```
+
+Call this inside your agent, after the conformance-probe check. If it returns
+`False`, do not run the tool. The gate does not execute the command for you.
 
 `check` blocks until a standing rule or a human settles the call, and returns a
 denial instead of raising when the bus is unreachable or nobody answers in
@@ -315,19 +368,15 @@ Use a distinct `invocation_id` for each model call in the same assignment,
 including internal retries. A failure and a completion cannot both claim
 the same call. Tool calls and model starts do not generate charges.
 
-Executors can use the framework-neutral sink without depending on PM internals:
+Create the sink with the worker's bus client and the same instance ID that
+appears on its assignments:
 
 ```python
 from logplane import BusTelemetrySink, ProducerIdentity
 
-telemetry = BusTelemetrySink(
-    bus,
-    producer=ProducerIdentity(
-        implementation="my-agent-adapter",
-        instance_id=worker_instance_id,
-        version="1.0.0",
-    ),
-)
+def telemetry_for(bus, assignment):
+    producer = ProducerIdentity("my-agent-adapter", assignment.worker_instance_id)
+    return BusTelemetrySink(bus, producer=producer)
 ```
 
 The sink supports `model_started/completed/failed` and
@@ -364,14 +413,14 @@ system:
 ```python
 from logplane import AdoptionBridge, AdoptionMode, CanarySelector, ExternalOrigin
 
-event = AdoptionBridge(bus).adopt(
-    origin=ExternalOrigin("legacy-system", "ticket-42"),
-    title="Handle ticket 42",
-    mode=AdoptionMode.CANARY,
-    selector=CanarySelector(10, namespace="first-rollout"),
-    context={"priority": "high"},
-    deadline_at=2000000000.0,
-)
+def adopt_ticket(bus, ticket_id):
+    return AdoptionBridge(bus).adopt(
+        origin=ExternalOrigin("legacy-system", ticket_id),
+        title=f"Handle {ticket_id}",
+        mode=AdoptionMode.CANARY,
+        selector=CanarySelector(10, namespace="first-rollout"),
+        priority="high",
+    )
 ```
 
 - **Controlled:** emits `task.created`; logplane owns execution.

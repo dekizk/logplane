@@ -11,6 +11,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -20,6 +22,8 @@ import time
 import urllib.error
 import urllib.request
 import venv
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 IMPORT_PROBE = """
@@ -61,6 +65,15 @@ def clean_environment() -> dict[str, str]:
     environment['NO_PROXY'] = ','.join(filter(None, [bypass, '127.0.0.1', 'localhost', '::1']))
     environment['no_proxy'] = environment['NO_PROXY']
     return environment
+
+
+def guide_example(guide: str) -> tuple[str, list[str]]:
+    """Take only the named Python example and its submit arguments, never a shell."""
+    workers = re.findall(r'^```python\n(# word_worker\.py\n.*?)^```$', guide, re.M | re.S)
+    submits = re.findall(r'^logplane submit ("Count words" .+)$', guide, re.M)
+    if len(workers) != 1 or len(submits) != 1:
+        raise ValueError('expected one word_worker.py and one Count words command in docs/integration.md')
+    return workers[0], shlex.split(submits[0])
 
 
 def stop_process(process: subprocess.Popen) -> None:
@@ -124,12 +137,26 @@ def check(wheel: Path, output: Path, constraints: Path | None = None) -> dict:
                     for process in processes:
                         if process.poll() is not None:
                             raise RuntimeError(f'process exited before {label}: {process.returncode}')
-                    if predicate():
-                        return
+                    result = predicate()
+                    if result:
+                        return result
                     time.sleep(0.2)
                 raise TimeoutError(f'timed out waiting for {label}')
 
-            venv.EnvBuilder(with_pip=True, system_site_packages=False).create(environment)
+            def completed_task(tid: str) -> dict:
+                def poll():
+                    task = json.loads(run('task', [cli, 'task', tid, '--json'], timeout=10))
+                    if task['status'] in {'failed', 'cancelled', 'deadline_exceeded'}:
+                        raise AssertionError(f'task unexpectedly terminal: {task}')
+                    if task['status'] == 'completed' and not task['assignment_active']:
+                        return task
+
+                return wait_for(f'task {tid} to complete', poll)
+
+            # Match python -m venv on POSIX. Relocatable interpreters can
+            # locate libpython relative to the binary, so copying it alone
+            # can break ensurepip before the wheel is even installed.
+            venv.EnvBuilder(with_pip=True, symlinks=True, system_site_packages=False).create(environment)
             python = str(environment / 'bin/python')
             cli = str(environment / 'bin/logplane')
             install = [python, '-m', 'pip', 'install', '--disable-pip-version-check', str(wheel)]
@@ -141,7 +168,7 @@ def check(wheel: Path, output: Path, constraints: Path | None = None) -> dict:
             run('dependency consistency', [python, '-m', 'pip', 'check'])
             imports = json.loads(run('import origins', [python, '-I', '-c', IMPORT_PROBE]))
             report['imports'] = imports
-            source_license = Path(__file__).resolve().parents[1] / 'LICENSE'
+            source_license = ROOT / 'LICENSE'
             if imports['license']['sha256'] != hashlib.sha256(source_license.read_bytes()).hexdigest():
                 raise AssertionError('installed license differs from source notice')
             report['license_verified'] = True
@@ -151,17 +178,16 @@ def check(wheel: Path, output: Path, constraints: Path | None = None) -> dict:
             report['version'] = version
             # Exercise the captured released database against installed modules,
             # outside the checkout. -I keeps the test's directory off sys.path.
-            upgrade_test = Path(__file__).resolve().parents[1] / 'tests/test_released_upgrade.py'
+            upgrade_test = ROOT / 'tests/test_released_upgrade.py'
             run('released database upgrade', [python, '-I', str(upgrade_test), '-v'])
             report['released_upgrade_verified'] = True
-            (work / 'check_example.py').write_text(
-                "from logplane import Completed\nclass Agent:\n"
-                " def execute(self, assignment):\n"
-                "  print('adapter chatter must not reach JSON')\n"
-                "  return Completed('probe passed')\n", encoding='utf-8')
+            run('guide imports and JSON', [python, '-I', str(ROOT / 'tests/test_integration_guide.py'), '-v'])
+            worker_source, submit_args = guide_example(
+                (ROOT / 'docs/integration.md').read_text(encoding='utf-8'))
+            (work / 'word_worker.py').write_text(worker_source, encoding='utf-8')
             probe = json.loads(run('adapter probe', [cli, 'adapter', 'check',
-                '--python-target', 'check_example:Agent', '--timeout', '10', '--json']))
-            if probe.get('ok') is not True:
+                '--python-target', 'word_worker:WordCounter', '--timeout', '10', '--json']))
+            if probe.get('ok') is not True or probe.get('outcome_type') != 'Completed':
                 raise AssertionError(probe)
             (work / 'hanging_example.py').write_text(
                 "import time\nclass Agent:\n def __init__(self): time.sleep(60)\n",
@@ -200,16 +226,7 @@ def check(wheel: Path, output: Path, constraints: Path | None = None) -> dict:
                 submitted = json.loads(run('submit', [cli, 'submit', 'Verify packaged workflow', '--json']))
                 task_id = str(submitted['payload']['task_id'])
                 correlation_id = submitted['correlation_id']
-                task = {}
-
-                def completed():
-                    nonlocal task
-                    task = json.loads(run('task', [cli, 'task', task_id, '--json'], timeout=10))
-                    if task['status'] in {'failed', 'cancelled', 'deadline_exceeded'}:
-                        raise AssertionError(f'task unexpectedly terminal: {task}')
-                    return task['status'] == 'completed' and not task['assignment_active']
-
-                wait_for('completed task', completed)
+                task = completed_task(task_id)
                 workflow = json.loads(run('workflow', [cli, 'workflow', correlation_id, '--json']))
                 if workflow['status'] != 'completed' or workflow['task_count'] != 1:
                     raise AssertionError(workflow)
@@ -278,6 +295,17 @@ def check(wheel: Path, output: Path, constraints: Path | None = None) -> dict:
                     'interventions': interventions, 'tasks': listing, 'workflows': flows,
                     'pending_decisions': pending, 'events': recorded}, indent=2), encoding='utf-8')
                 report['operator_interventions_verified'] = True
+                # The guide's Python client needs this private bus URL, not
+                # the default port or the developer's running installation.
+                env['LOGPLANE_URL'] = url
+                launch('guide-worker', [python, '-I', 'word_worker.py'])
+                created = json.loads(run('guide submit', [cli, 'submit', *submit_args, '--json']))
+                guide_task = completed_task(str(created['payload']['task_id']))
+                if guide_task['assignee'] != 'word-counter' or guide_task['completion_summary'] != '4 words':
+                    raise AssertionError(f'unexpected integration guide result: {guide_task}')
+                (output / 'guide-task.json').write_text(json.dumps(guide_task, indent=2), encoding='utf-8')
+                report['guide_task_id'] = guide_task['task_id']
+                report['integration_guide_verified'] = True
                 report.update(task_id=task_id, correlation_id=correlation_id, status='passed')
             finally:
                 for process in reversed(processes):
