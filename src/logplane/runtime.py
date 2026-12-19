@@ -72,6 +72,7 @@ RUNTIME_TOPICS = (
 )
 
 _PHASE_ACCEPTED = "accepted"
+_PHASE_STARTING = "starting"
 _PHASE_EXECUTING = "executing"
 _PHASE_PUBLISHING_OUTCOME = "publishing_outcome"
 
@@ -965,27 +966,40 @@ class WorkerRuntime:
                 if not self._transition_phase(
                     assignment,
                     _PHASE_ACCEPTED,
-                    _PHASE_EXECUTING,
+                    _PHASE_STARTING,
                 ):
                     return
-                self.log(
-                    f"[{self.name}] executing task {assignment.task_id} "
-                    f"attempt {assignment.attempt}: {assignment.goal}"
-                )
-                self._arm_attempt_timeout(assignment, lifecycle)
+                # Logging can block while the stream revokes this assignment.
+                # Resolve the adapter and prepare its timeout before the final
+                # ownership check. No callbacks between that check and entry.
+                phase = _PHASE_STARTING
                 try:
-                    outcome = ensure_outcome(self.executor.execute(assignment))
+                    self.log(
+                        f"[{self.name}] executing task {assignment.task_id} "
+                        f"attempt {assignment.attempt}: {assignment.goal}"
+                    )
+                    execute = self.executor.execute
+                    if not self._transition_phase(
+                        assignment,
+                        _PHASE_STARTING,
+                        _PHASE_EXECUTING,
+                        attempt_timer=self._attempt_timer(assignment, lifecycle),
+                    ):
+                        return
+                    phase = _PHASE_EXECUTING
+                    outcome = ensure_outcome(execute(assignment))
                 except Exception as exc:
-                    reason = f"executor raised {exc.__class__.__name__}: {exc}"
+                    source = "executor" if phase == _PHASE_EXECUTING else "execution setup"
+                    reason = f"{source} raised {exc.__class__.__name__}: {exc}"
                     if self.unexpected_exceptions_retryable:
                         outcome = RetryableFailure("executor_exception", reason)
                     else:
                         outcome = PermanentFailure("executor_exception", reason)
                 if not self._transition_phase(
                     assignment,
-                    _PHASE_EXECUTING,
+                    phase,
                     _PHASE_PUBLISHING_OUTCOME,
-                    check_deadline=False,
+                    check_deadline=phase == _PHASE_STARTING,
                 ):
                     return
                 # Read only now: the timer marks an attempt timed out while it
@@ -1110,20 +1124,16 @@ class WorkerRuntime:
             f"{self.attempt_timeout_seconds:g}-second limit",
         )
 
-    def _arm_attempt_timeout(self, assignment: AssignmentContext, lifecycle: dict) -> None:
+    def _attempt_timer(self, assignment: AssignmentContext, lifecycle: dict) -> Optional[threading.Timer]:
         if self.attempt_timeout_seconds is None:
-            return
+            return None
         timer = threading.Timer(
             self.attempt_timeout_seconds,
             self._attempt_timeout_elapsed,
             args=(assignment, lifecycle),
         )
         timer.daemon = True
-        with self._lock:
-            if assignment.assignment_id not in self._owned:
-                return
-            self._attempt_timers[assignment.assignment_id] = timer
-        timer.start()
+        return timer
 
     def _attempt_timeout_elapsed(self, assignment: AssignmentContext, lifecycle: dict) -> None:
         """The limit has passed: cancel the executor and give it a grace period."""
@@ -1144,7 +1154,8 @@ class WorkerRuntime:
         )
 
     def _cancel_running_locked(
-        self, assignment_id: str, *, timeout: Optional[tuple[AssignmentContext, dict]] = None
+        self, assignment_id: str, *, timeout: Optional[tuple[AssignmentContext, dict]] = None,
+        call_hook: bool = True,
     ) -> None:
         # Neither the stream reader nor the grace timer may wait on adapter code.
         grace = threading.Timer(
@@ -1152,8 +1163,10 @@ class WorkerRuntime:
             args=(assignment_id, timeout),
         )
         grace.daemon = True
-        self._cancellations[assignment_id] = _Cancellation(grace)
+        self._cancellations[assignment_id] = _Cancellation(grace, cancelling=call_hook)
         grace.start()
+        if not call_hook:
+            return
         threading.Thread(
             target=self._run_cancel_hook, args=(assignment_id,),
             name=f"{self.name}-cancel", daemon=True,
@@ -1323,6 +1336,7 @@ class WorkerRuntime:
         target: str,
         *,
         check_deadline: bool = True,
+        attempt_timer: Optional[threading.Timer] = None,
     ) -> bool:
         assignment_id = assignment.assignment_id
         expired = False
@@ -1333,6 +1347,11 @@ class WorkerRuntime:
                 or self._assignment_phases.get(assignment_id) != expected
             ):
                 return False
+            if attempt_timer is not None:
+                # The timer callback takes this same lock. It cannot see a
+                # half-started attempt or miss a very short timeout.
+                self._attempt_timers[assignment_id] = attempt_timer
+                attempt_timer.start()
             if (
                 check_deadline
                 and assignment.deadline_at is not None
@@ -1349,8 +1368,8 @@ class WorkerRuntime:
         return True
 
     def _deadline_elapsed(self, assignment_id: str) -> None:
-        self.log(f"[{self.name}] assignment deadline reached: {assignment_id}")
         self._revoke(assignment_id)
+        self.log(f"[{self.name}] assignment deadline reached: {assignment_id}")
 
     def _revoke(self, assignment_id: object) -> None:
         if not isinstance(assignment_id, str):
@@ -1366,7 +1385,10 @@ class WorkerRuntime:
             # A running timeout already owns cancellation and its original
             # grace deadline. Revocation only takes away permission to report.
             cancel_on_stop = False
-            if phase == _PHASE_EXECUTING and assignment_id not in self._timed_out:
+            if phase == _PHASE_STARTING and not self.stop_event.is_set():
+                # Preparation occupies a slot but there is no adapter call to cancel.
+                self._cancel_running_locked(assignment_id, call_hook=False)
+            elif phase == _PHASE_EXECUTING and assignment_id not in self._timed_out:
                 if self.stop_event.is_set():
                     # Worker release already supervises its own cleanup thread.
                     cancel_on_stop = True

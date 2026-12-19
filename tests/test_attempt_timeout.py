@@ -196,6 +196,44 @@ class AttemptTimeoutTests(RuntimeTestCase):
         self.assertEqual([], published(bus, "task.completed"))
         self.assertEqual([], published(bus, "task.attempt_failed"))
 
+    def test_revoked_start_callback_cannot_hold_a_slot_or_cancel_an_unstarted_executor(self):
+        entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
+        executor = CooperativeExecutor()
+
+        class Bus(FakeBus):
+            def publish(self, topic, payload, **options):
+                event = super().publish(topic, payload, **options)
+                if topic == "agent.stopped":
+                    stopped.set()
+                return event
+
+        def log(message):
+            if "executing task" in message:
+                entered.set()
+                release.wait(5)
+
+        bus = Bus()
+        worker = self.runtime(bus, executor, heartbeat_seconds=0.02)
+        worker.log = log
+
+        def events():
+            yield assigned_event()
+            try:
+                self.assertTrue(entered.wait(2))
+                yield {"topic": "task.cancel_requested", "payload": {"task_id": 1}}
+                self.assertTrue(stopped.wait(2))
+                self.assertTrue(worker._heartbeat_stop.is_set())
+            finally:
+                release.set()
+
+        with patch.object(runtime_module, "ATTEMPT_CANCEL_GRACE_SECONDS", 0.1):
+            worker.run(events())
+        self.assertEqual(ERROR_EXIT_CODE, worker.exit_code)
+        self.assertEqual([], executor.executed)
+        self.assertEqual([], executor.cancelled)
+        self.assertEqual([], published(bus, "task.attempt_failed"))
+        self.assertEqual({}, worker._cancellations)
+
     def test_blocked_cancel_hook_cannot_hold_the_stream_or_lease_even_after_execute_returns(self):
         self._check_stuck_cancel_hook(drain=False)
 

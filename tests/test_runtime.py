@@ -707,6 +707,95 @@ class RuntimeOwnershipTests(RuntimeTestCase):
         self.assertFalse(run_thread.is_alive())
         self.assertEqual(0, executor.calls)
 
+    def test_revocation_during_start_log_never_hands_work_to_the_executor(self):
+        for topic, payload in (
+            ("task.cancel_requested", {"task_id": 1}),
+            ("task.pause_requested", {"task_id": 1}),
+            ("workflow.pause_requested", {}),
+            ("task.created", {"task_id": 2, "supersedes_task_id": 1}),
+            ("task.assignment_expired", {"assignment_id": "task:1:attempt:1",
+                                         "worker_instance_id": "alice-1"}),
+            ("task.deadline_exceeded", {"task_id": 1, "last_assignment_id": "task:1:attempt:1"}),
+            ("agent.registered", {"name": "alice", "instance_id": "alice-2"}),
+            ("shutdown", {}),
+        ):
+            with self.subTest(topic=topic):
+                entered, release = threading.Event(), threading.Event()
+                calls = []
+
+                class Executor:
+                    def execute(self, assignment):
+                        calls.append("execute")
+                        return Completed("unexpected")
+
+                    def cancel(self, assignment_id):
+                        calls.append("cancel")
+
+                def log(message):
+                    if "executing task" in message:
+                        entered.set()
+                        release.wait(3)
+
+                bus = FakeBus()
+                worker = WorkerRuntime(bus, name="alice", instance_id="alice-1",
+                                       executor=Executor(), log=log, attempt_timeout_seconds=30)
+
+                def events():
+                    yield assigned_event()
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        if topic == "shutdown":
+                            worker.stop()
+                        else:
+                            worker.process_event({"topic": topic, "payload": payload,
+                                                  "correlation_id": "workflow-one"})
+                    finally:
+                        release.set()
+
+                worker.run(events())
+                self.assertEqual([], calls)
+                self.assertEqual(["task.started"], [e["topic"] for e in bus.published
+                                                     if e["topic"].startswith("task.")])
+                self.assertEqual(0, worker.active_count)
+                self.assertEqual({}, worker._attempt_timers)
+                self.assertEqual({}, worker._cancellations)
+
+    def test_deadline_rechecked_after_start_log_even_if_timer_has_not_fired(self):
+        now = 1000.0
+        calls = []
+
+        class Executor:
+            def execute(self, assignment):
+                calls.append(assignment.assignment_id)
+                return Completed("unexpected")
+
+        def log(message):
+            nonlocal now
+            if "executing task" in message:
+                now = 1060.0
+
+        bus = FakeBus([assigned_event(deadline_at=1060.0)])
+        worker = WorkerRuntime(bus, name="alice", instance_id="alice-1", executor=Executor(), log=log)
+        with patch("logplane.runtime.time.time", side_effect=lambda: now):
+            worker.run()
+        self.assertEqual([], calls)
+        self.assertEqual(["agent.registered", "task.started"], [e["topic"] for e in bus.published])
+        self.assertEqual({}, worker._deadline_timers)
+
+    def test_startup_error_before_executor_entry_reports_one_failure(self):
+        bus = FakeBus([assigned_event()])
+        executor = StaticExecutor(Completed("unexpected"))
+        worker = WorkerRuntime(bus, name="alice", instance_id="alice-1", executor=executor,
+                               log=lambda _: None, attempt_timeout_seconds=30)
+        with patch.object(threading.Timer, "start", side_effect=RuntimeError("timer unavailable")), \
+                patch.object(executor, "execute") as execute:
+            worker.run()
+        execute.assert_not_called()
+        self.assertEqual(["agent.registered", "task.started", "task.attempt_failed"],
+                         [event["topic"] for event in bus.published])
+        self.assertIn("timer unavailable", bus.published[-1]["payload"]["reason"])
+        self.assertEqual({}, worker._attempt_timers)
+
     def test_replayed_assignment_is_not_executed_after_cleanup(self):
         completed = threading.Event()
 

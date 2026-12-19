@@ -222,7 +222,7 @@ lost no leases. The verified backup and restore contained one artifact.
 - [x] **Approval-rule race.** Check the effective workflow rules at the first
   committed claim. Test replacement, clearing, duplicate hooks and replay
   without changing decisions that were valid when recorded.
-- [ ] **Cancellation-to-execution race.** Recheck ownership at the executor
+- [x] **Cancellation-to-execution race.** Recheck ownership at the executor
   handoff. A pause, cancellation, supersession, deadline or shutdown during
   the pre-execution log callback must prevent the call from starting.
 - [ ] **Aggregate cost overflow.** Two finite USD amounts of `1e308` must not
@@ -233,6 +233,11 @@ Local approval check: replacing allow with deny before the first write
 recorded only the deny. Across 50 repetitions of the two-hook race, both
 hooks followed the same receipt. Clearing rules, an expired retry window,
 replay of old decisions and the stand-in Claude hook trial also passed.
+
+Local handoff check: 100 repetitions of nine stop, revocation and deadline
+cases produced no calls to a revoked executor. In a separate SQLite trial,
+cancellation left the worker free for the next task, and pause/resume ran
+only the replacement attempt. Fresh replay agreed in both cases.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 

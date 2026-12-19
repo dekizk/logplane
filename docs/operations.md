@@ -527,9 +527,16 @@ the PM projection. Executor timeouts and worker lease expiry remain separate
 retryable attempt failures—they are not task deadlines.
 
 The runtime enforces the assignment deadline locally and follows cancellation,
-pause, supersession and lease-expiry events. When an attempt loses ownership,
-the worker suppresses its late output immediately and asks the adapter to
-cancel. The PM remains responsible for recording the task's outcome.
+pause, supersession and lease-expiry events. `task.started` records that the
+worker took the attempt, not proof that the adapter ran. After startup logging,
+the worker rechecks ownership, shutdown and the deadline immediately before
+handing the assignment to `execute()`. If a stop or revocation wins that race,
+the worker skips the call without invoking the adapter's cancel hook.
+
+After handoff, cancellation is cooperative. The worker suppresses late output
+and asks the adapter to cancel. If preparation itself is stuck when ownership
+is revoked, the same grace period protects the occupied slot. The PM remains
+responsible for recording the task's outcome.
 
 The worker gives both `execute()` and `cancel(assignment_id)` 10 seconds to
 return, even without an attempt timeout. If both return, the worker continues.
