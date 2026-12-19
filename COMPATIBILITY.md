@@ -98,8 +98,10 @@ worker failures.
    doctor, pending work, and representative task/workflow output.
 
 For the v0.16.0 development branch, upgrade the bus before starting the
-matching workers. New approval requests carry their wait limit, and model
-usage is now committed by the bus. Startup can append
+matching workers. New approval requests carry their wait limit and the
+[observed rules revision](docs/events.md#additive-fields-and-historical-rows).
+Older requests without these fields remain readable. Model usage is now
+committed by the bus. Startup can append
 [missing usage receipts](RECOVERY.md#upgrading-model-usage-accounting).
 Review the [legacy cost admission checks](RECOVERY.md#legacy-cost-admission-review)
 and [checksum rules](RECOVERY.md#file-checksums-and-stored-artifacts) before

@@ -126,6 +126,10 @@ earlier releases still replays:
   work but the assignment alone cannot authorize execution. Unresolved cases
   [stop scheduling for review](../RECOVERY.md#legacy-cost-admission-review).
   The reservation object and executor wire format are unchanged.
+- New `approval.requested` events from the gate include optional
+  `wait_seconds` and `rules_event_id` fields. Omission preserves the legacy
+  behavior. An explicit null revision means the gate saw no eligible rules;
+  a new rule installed before the request commits invalidates that observation.
 
 Core v2 topics:
 
@@ -182,12 +186,27 @@ changes task state or ownership.
 | `approval.rule_applied` | worker | Records that a standing rule settled a call, and which rule |
 | `approval.rules_set` | human | Replaces one workflow's standing allow and deny rules |
 
+The first write for a call uses the latest workflow rule set that was not
+published by the requesting worker. An empty set counts as a new revision.
+`approval.rule_applied` names that event in both `rules_event_id` and
+`caused_by`. New gates also include `rules_event_id` on `approval.requested`
+(`null` when no eligible set exists); its `caused_by` remains the assignment.
+Older requests without the field have no revision check.
+
+If a newer revision wins the write race, the bus returns HTTP 422 with
+`X-Logplane-Error: stale_approval_rules`. It records nothing and leaves
+the call's idempotency key available. The gate retries once with the same
+call ID and deadline. Repeated changes deny the call. The gate matches the
+full tool input summary. When the stored summary is shortened for display,
+the bus checks the revision, tool, rule membership and unconditional denies;
+it cannot reconstruct the omitted text from the digest.
+
 Both a resolution and an expiry reference the original request via `caused_by`.
 Only one can be recorded. A new answer must be timestamped **before** the
 request's `ts + wait_seconds`, even if no hook remains to publish the expiry.
 This limit applies to new answers, not to rereading a timely one.
 Requests without `wait_seconds` (including v0.15.x history) have no inferred
-timeout. Upgrade the bus before workers that publish the new request field.
+timeout. Upgrade the bus before workers that publish the new request fields.
 
 The bus checks the current assignment and worker instance in the same write
 transaction as a new request, rule application or human answer. A worker can

@@ -41,6 +41,12 @@ class ArtifactSizeConflict(EventValidationError):
     code = "artifact_size_conflict"
 
 
+class StaleApprovalRules(EventValidationError):
+    """The workflow rules changed before a new call could be recorded."""
+
+    code = "stale_approval_rules"
+
+
 class IdempotencyConflict(ValueError):
     """An idempotency key was reused for a different logical request."""
 
@@ -1054,9 +1060,11 @@ def _approval_call(event: _Event) -> None:
 
 
 def _approval_requested(event: _Event) -> None:
-    if set(event.payload) - {"wait_seconds"} != _APPROVAL_CALL_FIELDS:
+    if set(event.payload) - {"wait_seconds", "rules_event_id"} != _APPROVAL_CALL_FIELDS:
         raise EventValidationError("approval.requested has an invalid payload shape")
     _approval_call(event)
+    if event.payload.get("rules_event_id") is not None:
+        _require_positive_int_field(event.payload, "rules_event_id")
     if "wait_seconds" in event.payload and not _is_positive_number(event.payload["wait_seconds"]):
         raise EventValidationError("payload.wait_seconds must be a positive finite number")
 

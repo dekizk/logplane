@@ -3,7 +3,9 @@
 import io
 import json
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -126,6 +128,7 @@ class ApprovalContractTests(ApprovalStorageCase):
 
     def test_request_payload_shape_is_exact(self):
         for changes in ({"extra": 1}, {"input_digest": "abc"}, {"summary": "x" * 501},
+                        {"rules_event_id": True}, {"rules_event_id": 0},
                         {"tool_name": ""}, {"wait_seconds": 0}, {"wait_seconds": True},
                         {"wait_seconds": float("nan")}, {"wait_seconds": float("inf")}):
             with self.subTest(changes=changes):
@@ -239,6 +242,52 @@ class ApprovalContractTests(ApprovalStorageCase):
         self.assertEqual(real["id"], self.worker.publish(
             "approval.rule_applied", applied, caused_by=real["id"])["caused_by"])
 
+    def test_bus_checks_the_rule_revision_inside_the_write_transaction(self):
+        rule = self.set_rules(allow=["Bash"])
+        payload = {**self.call(), "decision": ALLOW, "rule": "Bash", "rules_event_id": rule["id"]}
+        advance = bus._advance_approval_history
+
+        def change_before_lock(conn, history):
+            advance(conn, history)
+            if not conn.in_transaction:
+                self.set_rules(deny=["Bash"])
+
+        with patch.object(bus, "_advance_approval_history", change_before_lock):
+            with self.assertRaisesRegex(bus.EventValidationError, "rules changed"):
+                self.worker.publish("approval.rule_applied", payload, caused_by=rule["id"])
+        self.assertEqual([], bus.fetch_after(0, ["approval.rule_applied"]))
+
+    def test_rule_receipt_retry_precedes_current_rule_check(self):
+        old = self.set_rules(allow=["Bash"])
+        payload = {**self.call(), "decision": ALLOW, "rule": "Bash", "rules_event_id": old["id"]}
+        options = {"caused_by": old["id"], "idempotency_key": "approval:call-1"}
+        original = self.worker.publish("approval.rule_applied", payload, **options)
+        self.set_rules()
+        self.assertEqual(original, self.worker.publish("approval.rule_applied", payload, **options))
+        with self.assertRaisesRegex(bus.EventValidationError, "rules changed"):
+            self.worker.publish("approval.rule_applied", {**payload, "approval_id": "new"},
+                                caused_by=old["id"], idempotency_key="approval:call-2")
+
+    def test_other_workflow_and_own_rules_do_not_invalidate_a_claim(self):
+        rules = self.set_rules(allow=["Bash"])
+        self.set_rules(deny=["Bash"], actor="coder")
+        other = self.human.publish("task.created", {"title": "another workflow"})
+        self.human.publish("approval.rules_set", {
+            "allow": [], "deny": [{"tool": "Bash"}], "reason": "unrelated",
+        }, correlation_id=other["correlation_id"])
+        applied = self.worker.publish("approval.rule_applied", {
+            **self.call(), "decision": ALLOW, "rule": "Bash", "rules_event_id": rules["id"],
+        }, caused_by=rules["id"])
+        self.assertEqual(rules["id"], applied["caused_by"])
+
+    def test_bus_refuses_mismatched_verdict_even_with_current_rules_id(self):
+        rules = self.set_rules(allow=["Bash"], deny=["Bash:git push*"])
+        for decision, rule in ((ALLOW, "Bash"), (DENY, "Read")):
+            with self.subTest(decision=decision), self.assertRaises(bus.EventValidationError):
+                self.worker.publish("approval.rule_applied", {
+                    **self.call(), "decision": decision, "rule": rule, "rules_event_id": rules["id"],
+                }, caused_by=rules["id"])
+
     def test_an_agent_cannot_answer_its_own_decision(self):
         blocked = bus.append_event("task.blocked", "coder", {
             "task_id": 1, "assignment_id": ASSIGNMENT_ID, "worker_instance_id": "coder-1",
@@ -329,6 +378,154 @@ class RuleTests(unittest.TestCase):
 
 
 class ApprovalGateTests(ApprovalStorageCase):
+    def test_deny_replacing_allow_before_commit_wins_and_survives_replay(self):
+        old = self.set_rules(allow=["Read"])
+        publish = self.worker.publish
+        replaced = []
+
+        def replace_before_append(topic, payload, **options):
+            if topic == "approval.rule_applied" and options["caused_by"] == old["id"]:
+                replaced.append(self.set_rules(deny=["Read"]))
+            return publish(topic, payload, **options)
+
+        with patch.object(self.worker, "publish", replace_before_append):
+            result = self.gate().check("Read", {"file_path": "notes"}, call_id="one")
+        self.assertEqual((DENY, "rule"), (result.decision, result.source))
+        applied, = bus.fetch_after(0, ["approval.rule_applied", "approval.requested"])
+        self.assertEqual(replaced[0]["id"], applied["caused_by"])
+        self.assertEqual(result.event_id, applied["id"])
+        self.assertEqual(DENY, applied["payload"]["decision"])
+        self.set_rules(allow=["Read"])
+        bus.init_db()
+        self.assertEqual(result, self.gate().check("Read", {"file_path": "notes"}, call_id="one"))
+        self.assertEqual([applied], bus.fetch_after(0, ["approval.rule_applied"]))
+
+    def test_concurrent_hook_settling_under_new_rules_wins_before_old_hook_appends(self):
+        old = self.set_rules(allow=["Read"])
+        publish = self.worker.publish
+        ready, resume = threading.Event(), threading.Event()
+
+        def delayed_publish(topic, payload, **options):
+            if topic == "approval.rule_applied" and options["caused_by"] == old["id"]:
+                ready.set()
+                self.assertTrue(resume.wait(5))
+            return publish(topic, payload, **options)
+
+        with patch.object(self.worker, "publish", delayed_publish), ThreadPoolExecutor(1) as pool:
+            first = pool.submit(self.gate().check, "Read", call_id="one")
+            try:
+                self.assertTrue(ready.wait(5))
+                self.set_rules(deny=["Read"])
+                winner = self.gate().check("Read", call_id="one")
+            finally:
+                resume.set()
+            self.assertEqual((DENY, "rule"), (winner.decision, winner.source))
+            self.assertEqual(winner, first.result(timeout=5))
+        self.assertEqual(1, len(bus.fetch_after(0, ["approval.rule_applied", "approval.requested"])))
+
+    def test_http_gate_retries_only_a_tagged_stale_rule_refusal(self):
+        from fastapi.testclient import TestClient
+
+        self.set_rules(allow=["Read"])
+        replies = []
+        with patch.object(bus, "API_TOKEN", None), TestClient(bus.app) as client:
+            def publish(topic, payload, **options):
+                if not replies:
+                    self.set_rules(deny=["Read"])
+                response = client.post("/events", json={
+                    "topic": topic, "actor": self.worker.actor, "payload": payload, **options,
+                })
+                replies.append((response.status_code, response.headers.get("X-Logplane-Error")))
+                response.raise_for_status()
+                return response.json()
+
+            with patch.object(self.worker, "publish", publish):
+                result = self.gate().check("Read", call_id="one")
+        self.assertEqual([(422, "stale_approval_rules"), (200, None)], replies)
+        self.assertEqual((DENY, "rule"), (result.decision, result.source))
+
+    def test_repeated_changes_are_bounded_and_fail_closed(self):
+        self.set_rules(allow=["Read"])
+        publish = self.worker.publish
+        claims = []
+
+        def change_each_time(topic, payload, **options):
+            claims.append(options["idempotency_key"])
+            self.set_rules(allow=["Read"])
+            return publish(topic, payload, **options)
+
+        with patch.object(self.worker, "publish", change_each_time):
+            result = self.gate().check("Read")
+        self.assertEqual((DENY, "error"), (result.decision, result.source))
+        self.assertEqual(2, len(claims))
+        self.assertEqual(claims[0], claims[1])
+        self.assertEqual([], bus.fetch_after(0, ["approval.rule_applied", "approval.requested"]))
+
+    def test_a_stale_rule_retry_cannot_restart_the_clock(self):
+        self.set_rules(allow=["Read"])
+        publish = self.worker.publish
+        elapsed = 0
+
+        def delayed(topic, payload, **options):
+            nonlocal elapsed
+            if not elapsed:
+                self.set_rules(allow=["Read"])
+                elapsed = 5
+            return publish(topic, payload, **options)
+
+        with patch.object(self.worker, "publish", delayed):
+            result = self.gate(clock=lambda: elapsed, wait_seconds=5).check("Read", call_id="one")
+        self.assertEqual((DENY, "timeout"), (result.decision, result.source))
+        self.assertEqual([], bus.fetch_after(0, ["approval.rule_applied", "approval.requested"]))
+
+    def test_first_rule_before_request_commit_prevents_stale_human_path(self):
+        publish = self.worker.publish
+
+        def deny_before_request(topic, payload, **options):
+            if topic == "approval.requested":
+                self.set_rules(deny=["Read"])
+            return publish(topic, payload, **options)
+
+        with patch.object(self.worker, "publish", deny_before_request):
+            result = self.gate(sleep=lambda _: self.fail("opened a stale request")).check("Read")
+        self.assertEqual((DENY, "rule"), (result.decision, result.source))
+        self.assertEqual([], bus.fetch_after(0, ["approval.requested"]))
+
+    def test_clearing_an_allow_before_commit_asks_once_and_preserves_the_answer(self):
+        self.set_rules(allow=["Read"])
+        publish = self.worker.publish
+        cleared = []
+
+        def clear_before_claim(topic, payload, **options):
+            if topic == "approval.rule_applied":
+                cleared.append(self.set_rules())
+            return publish(topic, payload, **options)
+
+        def answer(_):
+            request, = bus.fetch_after(0, ["approval.requested"])
+            self.assertEqual(cleared[0]["id"], request["payload"]["rules_event_id"])
+            self.resolve(request, decision=DENY)
+
+        with patch.object(self.worker, "publish", clear_before_claim):
+            result = self.gate(sleep=answer).check("Read", call_id="one")
+        self.assertEqual((DENY, "human"), (result.decision, result.source))
+        self.set_rules(allow=["Read"])
+        self.assertEqual(result, self.gate().check("Read", call_id="one"))
+        self.assertEqual([], bus.fetch_after(0, ["approval.rule_applied"]))
+
+    def test_legacy_allow_already_stale_when_recorded_is_not_replayed(self):
+        old = self.set_rules(allow=["Bash"])
+        self.set_rules(deny=["Bash"])
+        with patch.object(bus, "_check_approval_references", return_value=None):
+            self.worker.publish("approval.rule_applied", {
+                **self.call(), "decision": ALLOW, "rules_event_id": old["id"], "rule": "Bash",
+            }, caused_by=old["id"], idempotency_key=f"approval:{ASSIGNMENT_ID}:c1")
+        self.set_rules(allow=["Bash"])
+        before = bus.fetch_after(0, None)
+        result = self.gate().check("Bash", {"command": "git push"}, call_id="c1")
+        self.assertFalse(result.allowed)
+        self.assertEqual(before, bus.fetch_after(0, None))
+
     def test_timely_human_decisions_survive_the_wait_deadline_on_reentry(self):
         for call_id, decision in (("first", ALLOW), ("second", DENY)):
             with self.subTest(decision=decision):
@@ -688,9 +885,12 @@ class ApprovalGateTests(ApprovalStorageCase):
         self.assertEqual((DENY, "error"), (result.decision, result.source))
 
     def test_long_inputs_are_truncated_for_display_but_digested_whole(self):
-        command = "echo " + "x" * 2000
-        self.set_rules(allow=["Bash:echo *"])
-        self.assertTrue(self.gate().check("Bash", {"command": command}).allowed)
+        command = "echo " + "x" * 2000 + " done"
+        self.set_rules(allow=["Bash:echo * done"])
+        first = self.gate().check("Bash", {"command": command}, call_id="long")
+        self.assertTrue(first.allowed)
+        self.set_rules(deny=["Bash"])
+        self.assertEqual(first, self.gate().check("Bash", {"command": command}, call_id="long"))
         payload = bus.fetch_after(0, ["approval.rule_applied"])[0]["payload"]
         self.assertEqual(500, len(payload["summary"]))
         self.assertEqual(input_digest({"command": command}), payload["input_digest"])

@@ -42,7 +42,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 import httpx
 
 from logplane.client import BusProtocolError
-from logplane.event_validation import IdempotencyConflict
+from logplane.event_validation import IdempotencyConflict, StaleApprovalRules
 from logplane.limits import MAX_APPROVAL_SUMMARY_CHARS
 from logplane.projection import ACTIVE_TASK_STATUSES, PMState, PROJECTION_TOPICS, apply_event
 from logplane.topics import APPROVAL_TOPICS
@@ -194,6 +194,24 @@ def evaluate_rules(
         if _matches(rule, tool_name, summary, allowing=True):
             return ALLOW, rule
     return None
+
+
+def rule_claim_matches(rules: ApprovalRules, payload: dict, *, full_summary: Optional[str] = None) -> bool:
+    """Verify a rule claim without treating a shortened display string as the full input."""
+    tool = payload["tool_name"]
+    summary = payload["summary"] if full_summary is None else full_summary
+    if full_summary is None and len(summary) == MAX_APPROVAL_SUMMARY_CHARS and summary.endswith("…"):
+        # Only the gate has the original input. The bus can still check
+        # membership, tool and unconditional denies for a truncated summary.
+        if payload["decision"] == ALLOW and any(
+            rule.input is None and fnmatch.fnmatchcase(tool, rule.tool) for rule in rules.deny
+        ):
+            return False
+        candidates = rules.allow if payload["decision"] == ALLOW else rules.deny
+        return any(rule.text() == payload["rule"] and fnmatch.fnmatchcase(tool, rule.tool)
+                   for rule in candidates)
+    match = evaluate_rules(rules, tool, summary)
+    return match is not None and (match[0], match[1].text()) == (payload["decision"], payload["rule"])
 
 
 def _rule_list(value: object) -> Optional[tuple[Rule, ...]]:
@@ -454,18 +472,35 @@ class ApprovalGate:
             "summary": _truncate(summary),
             "input_digest": input_digest(tool_input),
         }
-        event = self._recorded_call(call, started_at) if call_id else None
-        if event is None:
+        event = self._recorded_call(call, summary, started_at) if call_id else None
+        # A rule change can invalidate either the rule or human path. Retry
+        # once with the same identity and deadline; never spin on policy churn.
+        for attempt in range(2):
+            if event is not None:
+                break
+            if attempt:
+                if self._stopped():
+                    return ApprovalResult(DENY, "the attempt was stopped", "error")
+                if self._clock() >= deadline:
+                    return ApprovalResult(DENY, "the approval check timed out", "timeout")
             try:
                 event = self._open_call(call, summary)
+            except StaleApprovalRules:
+                continue
             except (IdempotencyConflict, httpx.HTTPStatusError) as exc:
-                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code != 409:
-                    raise
+                if isinstance(exc, httpx.HTTPStatusError):
+                    if (exc.response.status_code == 422
+                            and exc.response.headers.get("X-Logplane-Error") == StaleApprovalRules.code):
+                        continue
+                    if exc.response.status_code != 409:
+                        raise
                 # Another hook claimed this ID between lookup and publication.
                 # Follow it only after verifying the original tool and input.
-                event = self._recorded_call(call, started_at)
+                event = self._recorded_call(call, summary, started_at)
                 if event is None:
                     raise
+        if event is None:
+            return ApprovalResult(DENY, "approval rules changed repeatedly", "error")
         if event["topic"] == "approval.requested":
             return self._wait(event, deadline, ownership)
         if not ownership.active(self):
@@ -482,7 +517,7 @@ class ApprovalGate:
             decision, f"standing {decision} rule {payload['rule']!r} "
             f"(rules event #{payload['rules_event_id']})", "rule", event["id"])
 
-    def _recorded_call(self, call: dict, started_at: float) -> Optional[dict]:
+    def _recorded_call(self, call: dict, summary: str, started_at: float) -> Optional[dict]:
         # Old gates used separate keys for rules and requests. Follow the
         # first path in log order, even if a request is still unanswered.
         events = self.bus.query_all(
@@ -500,7 +535,15 @@ class ApprovalGate:
                 payload.get(key) != value for key, value in call.items()
             ):
                 raise ValueError("tool call identity changed")
-            if event["topic"] == "approval.requested":
+            if event["topic"] == "approval.rule_applied":
+                # Old buses could commit stale allows. Validate against the
+                # original prefix, never a rule installed after this decision.
+                rules = self._rules(before_id=event["id"])
+                if (rules is None or rules.event_id != event["caused_by"]
+                        or rules.event_id != payload["rules_event_id"]
+                        or not rule_claim_matches(rules, payload, full_summary=summary)):
+                    raise ValueError("recorded approval did not match its effective rules")
+            else:
                 if event["caused_by"] != self.assignment_event_id:
                     raise ValueError("approval request belongs to a different assignment")
                 # Only answers settled before this check are receipts. An
@@ -526,18 +569,22 @@ class ApprovalGate:
                 caused_by=rules.event_id, idempotency_key=key,
             )
         return self.bus.publish(
-            "approval.requested", {**call, "wait_seconds": self.wait_seconds},
+            "approval.requested", {**call, "wait_seconds": self.wait_seconds,
+                                   "rules_event_id": rules.event_id if rules else None},
             caused_by=self.assignment_event_id,
             idempotency_key=key,
         )
 
-    def _rules(self) -> Optional[ApprovalRules]:
+    def _rules(self, *, before_id: Optional[int] = None) -> Optional[ApprovalRules]:
         if self.correlation_id is None:
             return None
         events = self.bus.query_all(
             topics=["approval.rules_set"], correlation_id=self.correlation_id
         )
-        return latest_rules(events, exclude_actor=self.bus.actor)
+        return latest_rules(
+            (ev for ev in events if before_id is None or ev["id"] < before_id),
+            exclude_actor=self.bus.actor,
+        )
 
     def _stopped(self) -> bool:
         return self._should_stop is not None and self._should_stop()

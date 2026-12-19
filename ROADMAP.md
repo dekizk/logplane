@@ -110,8 +110,8 @@ Hermes notes also record credential-free coordination trials.
 
 ## v0.16.0 — reliability hardening (in progress)
 
-**Release on hold.** The combined-review fixes are implemented. The release
-candidate still needs verification and a clean eight-hour soak before tagging.
+**Release on hold.** Close the final review findings below, then verify
+the release candidate and run a clean eight-hour soak before tagging.
 The Copycheck pilot and overnight run follow the v0.16.0 release.
 
 ### First pass — implemented, not release sign-off
@@ -216,6 +216,23 @@ partial claims. A valid v0.15.1 log upgraded and restored unchanged; an
 already conflicting one stopped with both event IDs. Over HTTP, a single
 stand-in worker failed one conflicting result, completed the next task and
 lost no leases. The verified backup and restore contained one artifact.
+
+### Final review of `019743b` — before freezing a candidate
+
+- [x] **Approval-rule race.** Check the effective workflow rules at the first
+  committed claim. Test replacement, clearing, duplicate hooks and replay
+  without changing decisions that were valid when recorded.
+- [ ] **Cancellation-to-execution race.** Recheck ownership at the executor
+  handoff. A pause, cancellation, supersession, deadline or shutdown during
+  the pre-execution log callback must prevent the call from starting.
+- [ ] **Aggregate cost overflow.** Two finite USD amounts of `1e308` must not
+  crash planning, replay or JSON reporting. Keep budget comparisons exact
+  and block work that exceeds the limit.
+
+Local approval check: replacing allow with deny before the first write
+recorded only the deny. Across 50 repetitions of the two-hook race, both
+hooks followed the same receipt. Clearing rules, an expired retry window,
+replay of old decisions and the stand-in Claude hook trial also passed.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 

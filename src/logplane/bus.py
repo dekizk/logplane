@@ -33,6 +33,7 @@ from logplane.event_validation import (
     ArtifactSizeConflict,
     EventValidationError,
     IdempotencyConflict,
+    StaleApprovalRules,
     _is_nonnegative_int,
     _is_nonnegative_number as _is_nonnegative_number,
     _is_positive_int,
@@ -40,7 +41,9 @@ from logplane.event_validation import (
     validate_event,
 )
 
-from logplane.approvals import ApprovalHistory, approval_deadline, current_owner
+from logplane.approvals import (
+    ApprovalHistory, ApprovalRules, approval_deadline, current_owner, latest_rules, rule_claim_matches,
+)
 from logplane.artifacts import ArtifactError, collect_artifact_refs, iter_artifact_refs
 from logplane.legacy import check_legacy_environment
 from logplane.projection import PROJECTION_TOPICS
@@ -610,6 +613,19 @@ def _advance_approval_history(conn: sqlite3.Connection, history: ApprovalHistory
     history.consume(row_to_dict(row) for row in rows)
 
 
+def _current_rules(conn: sqlite3.Connection, workflow: Optional[str], actor: str) -> Optional[ApprovalRules]:
+    """Read the newest eligible revision under the same write lock as the claim."""
+    rows = conn.execute(
+        "SELECT * FROM events WHERE topic='approval.rules_set' AND correlation_id=? "
+        "AND actor<>? ORDER BY id DESC", (workflow, actor),
+    )
+    for row in rows:
+        rules = latest_rules([row_to_dict(row)])
+        if rules is not None:
+            return rules
+    return None
+
+
 def _check_approval_references(
     conn: sqlite3.Connection,
     *,
@@ -649,6 +665,12 @@ def _check_approval_references(
                 "approval.requested must be caused by its task.assigned event"
             )
         require_active(assignment, actor, payload, assignment["id"])
+        # Older callers did not supply a revision. New gates also fence the
+        # no-match path, including a first rule replacing no rules at all.
+        if "rules_event_id" in payload:
+            current = _current_rules(conn, assignment["correlation_id"], actor)
+            if payload["rules_event_id"] != (current.event_id if current else None):
+                raise StaleApprovalRules("approval rules changed before the request")
         return
     if topic == "approval.rule_applied":
         assignment = _require_own_assignment(
@@ -668,6 +690,11 @@ def _check_approval_references(
                 "approval rules belong to a different workflow"
             )
         require_active(assignment, actor, payload, assignment["id"])
+        current = _current_rules(conn, assignment["correlation_id"], actor)
+        if current is None or current.event_id != caused_by:
+            raise StaleApprovalRules("approval rules changed before the decision")
+        if not rule_claim_matches(current, payload):
+            raise EventValidationError("approval decision does not match the effective rule")
         return
     if topic in {"approval.resolved", "approval.expired"}:
         request = conn.execute("SELECT * FROM events WHERE id = ?", (caused_by,)).fetchone()
@@ -1313,7 +1340,7 @@ async def publish(req: PublishRequest) -> dict:
             req.correlation_id,
             req.producer,
         )
-    except ArtifactSizeConflict as exc:
+    except (ArtifactSizeConflict, StaleApprovalRules) as exc:
         raise HTTPException(status_code=422, detail=str(exc),
                             headers={"X-Logplane-Error": exc.code}) from exc
     except EventValidationError as exc:

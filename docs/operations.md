@@ -223,6 +223,12 @@ logplane approval-rules CORRELATION_ID \
 logplane approval-rules CORRELATION_ID --clear --reason "back to asking"
 ```
 
+The order in the log decides which rules apply. If you replace or clear a
+rule before the gate records its first decision or request, the gate checks
+again under the new rules. A repeated check uses the original decision if
+it was valid when recorded and the same attempt still owns the task. An old
+allow that was already superseded when recorded cannot grant permission.
+
 A rule is `TOOL` or `TOOL:INPUT_PATTERN`, with shell-style wildcards. The input
 is one line: the command for Bash, the path for file tools, the URL for
 WebFetch. Deny rules are checked first, then allow rules; a call that no rule
