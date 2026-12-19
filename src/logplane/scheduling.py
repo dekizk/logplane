@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 from math import isinf
+from sys import float_info
 from typing import Iterable, Optional
 
 
@@ -22,6 +23,20 @@ def exact_usd(value: float) -> Fraction:
     precision setting. Convert to a JSON number only for display, not admission.
     """
     return Fraction(str(value)) if value else Fraction()
+
+
+def usd_display_fields(
+    amount: Fraction | float, *, field: str = "cost_usd", compact: bool = False,
+) -> dict[str, int | float]:
+    """Bound only the reported number, never the amount used for admission."""
+    if amount > float_info.max:
+        return {field: float_info.max, f"{field}_overflow": True}
+    if isinstance(amount, Fraction):
+        # Telemetry has historically rendered whole-dollar totals as integers.
+        if compact and amount.denominator == 1:
+            return {field: amount.numerator}
+        return {field: float(amount)}
+    return {field: amount}
 
 
 def legacy_cost_sum(values: Iterable[float], *, compensated: bool) -> float:

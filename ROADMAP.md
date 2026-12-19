@@ -110,8 +110,9 @@ Hermes notes also record credential-free coordination trials.
 
 ## v0.16.0 — reliability hardening (in progress)
 
-**Release on hold.** Close the final review findings below, then verify
-the release candidate and run a clean eight-hour soak before tagging.
+**Release on hold.** The three final-review fixes are implemented. Verify
+them together, then freeze and test the candidate and run a clean eight-hour
+soak before tagging.
 The Copycheck pilot and overnight run follow the v0.16.0 release.
 
 ### First pass — implemented, not release sign-off
@@ -225,7 +226,7 @@ lost no leases. The verified backup and restore contained one artifact.
 - [x] **Cancellation-to-execution race.** Recheck ownership at the executor
   handoff. A pause, cancellation, supersession, deadline or shutdown during
   the pre-execution log callback must prevent the call from starting.
-- [ ] **Aggregate cost overflow.** Two finite USD amounts of `1e308` must not
+- [x] **Aggregate cost overflow.** Two finite USD amounts of `1e308` must not
   crash planning, replay or JSON reporting. Keep budget comparisons exact
   and block work that exceeds the limit.
 
@@ -238,6 +239,15 @@ Local handoff check: 100 repetitions of nine stop, revocation and deadline
 cases produced no calls to a revoked executor. In a separate SQLite trial,
 cancellation left the worker free for the next task, and pause/resume ran
 only the replacement attempt. Fresh replay agreed in both cases.
+
+Local [cost overflow check](docs/operations.md#agent-limits-and-workflow-budgets):
+a stand-in reported two `1e308` charges and one cent. The capped workflow
+stayed blocked while an independent workflow completed work before restart,
+after cold replay and after snapshot restart. CLI JSON remained finite, and
+backup/restore preserved the exact total including the cent. Late charges
+also fenced a stale delivery without reusing its attempt ID.
+Two overflow histories written on Python 3.11 (v0.15.1 and `6b62195`)
+replayed on 3.13 with identical scheduling decisions and no event changes.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 

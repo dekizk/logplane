@@ -906,6 +906,16 @@ each decoded JSON number, with no tolerance or intermediate rounding: three
 $0.10 reservations fit a $0.30 limit. Display precision is not the admission
 precision. No charge can be recovered for a model call that was never reported.
 
+If a cost total exceeds the largest finite float, the CLI shows
+`cost exceeds display range`. In JSON, the numeric `cost_usd` field is then
+capped at `1.7976931348623157e+308` and `cost_usd_overflow` is true. This
+applies independently to the workflow budget, telemetry totals and each
+model. A budget block uses the corresponding `used` and `used_overflow`
+fields. An absent overflow flag means false. A flagged number is a lower
+bound, not the exact total. The original receipts and exact comparisons
+are unchanged: a finite cost cap still blocks new work in that workflow,
+without preventing unrelated workflows from running.
+
 Use `--unbounded-tokens --reserve-tokens-per-assignment 0` or
 `--unbounded-cost --reserve-cost-per-assignment 0` to remove a budget
 explicitly. A limit and its reservation must be changed together. Attempt

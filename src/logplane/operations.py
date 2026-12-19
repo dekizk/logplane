@@ -19,7 +19,7 @@ from logplane.projection import (
     retry_budget_exhausted,
     retry_grant_used,
 )
-from logplane.scheduling import exact_usd
+from logplane.scheduling import exact_usd, usd_display_fields
 from logplane.telemetry import model_cost_usd
 
 _UNSET_CANDIDATE = object()
@@ -1018,7 +1018,7 @@ def summarize_telemetry(events: Iterable[dict]) -> dict:
         },
         "usage": {
             **{key: _clean_number(value) for key, value in usage_totals.items()},
-            "cost_usd": _display_cost(cost_total),
+            **usd_display_fields(cost_total, compact=True),
         },
         "usage_samples": usage_samples,
         "cost_samples": cost_samples,
@@ -1026,7 +1026,7 @@ def summarize_telemetry(events: Iterable[dict]) -> dict:
             {
                 **group,
                 "total_tokens": _clean_number(group["total_tokens"]),
-                "cost_usd": _display_cost(group["cost_usd"]),
+                **usd_display_fields(group["cost_usd"], compact=True),
             }
             for _, group in sorted(
                 by_model.items(), key=lambda item: (str(item[0][0]), str(item[0][1]))
@@ -1111,10 +1111,6 @@ def _number(value: object) -> Optional[float]:
     ):
         return float(value)
     return None
-
-
-def _display_cost(value: Fraction) -> int | float:
-    return value.numerator if value.denominator == 1 else float(value)
 
 
 def _clean_number(value: float) -> int | float:

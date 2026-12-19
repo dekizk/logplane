@@ -485,6 +485,93 @@ os._exit(78)
         with self.assertRaisesRegex(ValueError, "operator review"):
             plan_next_emission(state, self.now)
 
+    def test_overflow_blocks_only_the_affected_workflow_across_replay_and_restart(self):
+        self.policy(sys.float_info.max, 0.10)
+        task = self.assign()
+        self.report(task, "first", 1e308)
+        self.assertTrue(save_projection(bus.DB_PATH, load_projection(bus.DB_PATH)))
+        self.report(task, "second", 1e308)
+        self.finish(task)
+        other = bus.append_event("task.created", "human", {"title": "independent"},
+                                 correlation_id="other")
+        bus.init_db()
+        warm = load_projection(bus.DB_PATH)
+        self.assertIsNotNone(warm.snapshot_event_id)
+        for state in (initial_cursor(self.pm).state, warm.state,
+                      load_projection(bus.DB_PATH, use_snapshot=False).state):
+            plan = plan_next_emission(state, self.now)
+            self.assertEqual(other["payload"]["task_id"], plan["payload"]["task_id"])
+            record = state.assignment_accounting[task.assignment_id]
+            self.assertEqual(2 * 10**308, record.exact_cost_usd())
+            self.assertEqual(sys.float_info.max, record.charged_cost_usd())
+            for mode in (None, False, True):
+                block = state.workflow_budget_block("flow", self.now, legacy_compensated=mode)
+                self.assertEqual("cost_usd", block["resource"])
+                self.assertEqual(sys.float_info.max, block["used"])
+                self.assertTrue(block["used_overflow"])
+                json.dumps(block, allow_nan=False)
+        independent = self.assign()
+        self.finish(independent)
+        self.assertIsNone(plan_next_emission(initial_cursor(self.pm).state, self.now))
+
+    def test_late_overflow_fences_an_in_flight_assignment_and_consumes_its_identity(self):
+        self.policy(1, 0.10)
+        task = self.assign()
+        self.finish(task)
+        planned = plan_next_emission(initial_cursor(self.pm).state, self.now)
+        self.report(task, "late-a", 1e308)
+        self.report(task, "late-b", 1e308)
+        stale = self.pm.publish(**planned)
+        worker = WorkerRuntime(DirectClient("alice"), name="alice", instance_id="alice-1", executor=None)
+        self.assertFalse(worker._assignment_is_accepted(stale))
+        state = initial_cursor(self.pm).state
+        self.assertEqual("open", state.tasks[2].status)
+        self.assertEqual(1, state.tasks[2].last_assignment_attempt)
+        self.assertIsNone(plan_next_emission(state, self.now))
+        # Removing the cap must not reuse the rejected delivery's idempotency key.
+        self.policy(None, 0)
+        self.assertEqual("task:2:attempt:2", self.assign().assignment_id)
+
+    def test_overflow_across_tasks_is_explicit_in_text_and_strict_json(self):
+        # No monetary limit: the workflow must still schedule after overflow.
+        for _ in range(2):
+            task = self.assign()
+            self.report(task, "large", 1e308)
+            self.finish(task)
+
+        class Observer:
+            def query_all(self, *, topics=None, correlation_id=None):
+                return bus.fetch_after(0, topics, correlation_id=correlation_id)
+
+        def workflow(*flags):
+            out, err = io.StringIO(), io.StringIO()
+            code = cli.main(["workflow", "flow", *flags], stdout=out, stderr=err,
+                            client_factory=lambda *a, **kw: Observer(), clock=lambda: self.now)
+            self.assertEqual(0, code, err.getvalue())
+            return out.getvalue()
+
+        view = json.loads(workflow("--json"))
+        json.dumps(view, allow_nan=False)
+        self.assertIsNone(view["budget"]["blocked"])
+        for row in (view["budget"], view["telemetry"]["usage"], view["telemetry"]["by_model"][0]):
+            self.assertEqual(sys.float_info.max, row["cost_usd"])
+            self.assertTrue(row["cost_usd_overflow"])
+        self.assertEqual(2, workflow().count("cost exceeds display range"))
+        self.assertEqual(3, self.assign().task_id)
+
+    def test_overflow_with_a_fractional_tail_preserves_exact_charges(self):
+        task = self.assign()
+        for invocation, amount in (("a", 1e308), ("b", 1e308), ("c", 0.01)):
+            self.report(task, invocation, amount)
+        self.finish(task)
+        state = initial_cursor(self.pm).state
+        exact = state.assignment_accounting[task.assignment_id].exact_cost_usd()
+        self.assertEqual(2 * 10**310 + 1, exact * 100)
+        summary = summarize_telemetry(bus.fetch_after(0, None))
+        self.assertTrue(summary["usage"]["cost_usd_overflow"])
+        self.assertTrue(summary["by_model"][0]["cost_usd_overflow"])
+        json.dumps(summary, allow_nan=False)
+
     def test_policy_and_usage_totals_keep_sub_cent_precision_and_stay_json_numbers(self):
         self.policy(0.0000000003, 0.0000000001)
         task = self.assign()
@@ -498,6 +585,8 @@ os._exit(78)
         self.assertEqual(2e-10, budget["cost_usd"])
         self.assertEqual(2e-10, telemetry["usage"]["cost_usd"])
         self.assertEqual(2e-10, telemetry["by_model"][0]["cost_usd"])
+        for row in (budget, telemetry["usage"], telemetry["by_model"][0]):
+            self.assertNotIn("cost_usd_overflow", row)
         json.dumps([budget, telemetry], allow_nan=False)
 
     def test_no_tolerance_for_even_a_tiny_overrun_within_one_attempt(self):

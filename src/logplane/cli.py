@@ -1221,6 +1221,12 @@ def _format_explanation(value: dict) -> str:
     return result
 
 
+def _format_cost(usage: dict) -> str:
+    if usage.get("cost_usd_overflow"):
+        return "cost exceeds display range"
+    return f"${usage.get('cost_usd', 0):.6f}"
+
+
 def _format_workflow(value: dict) -> str:
     lines = [
         f"Workflow {value['correlation_id']} · {value['status']} · {value['task_count']} tasks"
@@ -1250,7 +1256,7 @@ def _format_workflow(value: dict) -> str:
     budget = value.get("budget", {})
     lines.append(
         f"  Accounting: {budget.get('tokens', 0)} tokens · "
-        f"${budget.get('cost_usd', 0):.6f} · "
+        f"{_format_cost(budget)} · "
         f"{budget.get('attempts', 0)} attempts · "
         f"{budget.get('active_reservations', 0)} active reservations"
     )
@@ -1287,7 +1293,7 @@ def _format_usage(telemetry: dict) -> str:
         else "tokens not reported"
     )
     cost_text = (
-        f"${usage['cost_usd']:.6f}"
+        _format_cost(usage)
         if telemetry["cost_samples"]
         else "cost not reported"
     )

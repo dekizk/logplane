@@ -17,6 +17,7 @@ from logplane.scheduling import (
     exact_usd,
     legacy_cost_sum,
     task_schedule_key,
+    usd_display_fields,
     validate_task_priority,
 )
 from logplane.limits import MAX_RETRY_AFTER_SECONDS
@@ -242,7 +243,8 @@ class AssignmentAccountingRecord:
         return max(self.reserved_tokens, reported) if self.active or missing else reported
 
     def charged_cost_usd(self) -> float:
-        return float(self.exact_cost_usd())
+        """Finite display value; use exact_cost_usd() for computations."""
+        return usd_display_fields(self.exact_cost_usd())["cost_usd"]
 
     def exact_cost_usd(self) -> Fraction:
         reported = sum((exact_usd(item[2]) for item in self.usage.values()
@@ -423,7 +425,7 @@ class PMState:
         records = self.workflow_accounting(correlation_id, index)
         return {
             "tokens": sum(record.charged_tokens() for record in records),
-            "cost_usd": float(sum(record.exact_cost_usd() for record in records)) if records else 0,
+            **usd_display_fields(sum(record.exact_cost_usd() for record in records)),
             "attempts": len(records),
             "active_reservations": sum(1 for record in records if record.active),
             "missing_token_reports": sum(
@@ -459,8 +461,9 @@ class PMState:
             return None
         records = self.workflow_accounting(correlation_id, index)
 
-        def blocked(resource: str, used: float, reservation: float, maximum: float) -> dict[str, object]:
-            return {"resource": resource, "used": used, "reservation": reservation,
+        def blocked(resource: str, used: float | Fraction, reservation: float, maximum: float) -> dict[str, object]:
+            usage = usd_display_fields(used, field="used") if resource == "cost_usd" else {"used": used}
+            return {"resource": resource, **usage, "reservation": reservation,
                     "maximum": maximum, "policy_event_id": control.policy_event_id}
 
         if control.max_attempts is not None and len(records) >= control.max_attempts:
@@ -483,7 +486,7 @@ class PMState:
             else:
                 cost = sum((record.exact_cost_usd() for record in records), Fraction())
                 if cost + exact_usd(reservation) > exact_usd(limit):
-                    return blocked("cost_usd", float(cost), reservation, limit)
+                    return blocked("cost_usd", cost, reservation, limit)
         started_at = self.workflow_first_created_at(correlation_id, index)
         if (
             control.max_wall_clock_seconds is not None
