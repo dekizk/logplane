@@ -31,6 +31,13 @@ event is committed. An identical retry of an old event still returns its
 receipt. The PM can copy existing task context and human decisions into an
 assignment without reinterpreting those historical inputs.
 
+The first committed artifact reference sets the byte size for that digest
+throughout the database. A different size in a later event returns HTTP 422
+with `X-Logplane-Error: artifact_size_conflict`. The event, any new reference
+claims and any associated usage receipt are rolled back together. A corrected
+request may reuse the rejected request's key. A key already committed with
+different data still returns HTTP 409.
+
 Validation and recovery deliberately operate at three different layers:
 
 1. `bus.py` structurally validates known v2 envelopes and payloads before

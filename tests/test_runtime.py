@@ -263,13 +263,13 @@ class RuntimeOutcomeTests(RuntimeTestCase):
         self.assertTrue(runtime.stop_event.is_set())
         self.assertEqual(0, executor.calls)
 
-    def test_refusal_of_a_valid_completion_is_not_reclassified_as_bad_output(self):
+    def run_refused_completion(self, status, headers):
         class RejectingBus(FakeBus):
             def publish(self, topic, payload, **kwargs):
                 if topic == "task.completed":
                     request = httpx.Request("POST", "http://bus/events")
-                    raise httpx.HTTPStatusError("refused", request=request,
-                                                response=httpx.Response(422, request=request))
+                    response = httpx.Response(status, request=request, headers=headers)
+                    raise httpx.HTTPStatusError("refused", request=request, response=response)
                 return super().publish(topic, payload, **kwargs)
 
         bus = RejectingBus([assigned_event()])
@@ -277,8 +277,22 @@ class RuntimeOutcomeTests(RuntimeTestCase):
                                executor=StaticExecutor(Completed("ok", {"value": 42})),
                                heartbeat_seconds=100, log=lambda _: None)
         worker.run()
-        self.assertEqual(1, worker.exit_code)
-        self.assertNotIn("task.attempt_failed", [event["topic"] for event in bus.published])
+        return worker, bus
+
+    def test_only_an_explicit_size_conflict_on_completion_is_a_local_failure(self):
+        worker, bus = self.run_refused_completion(422, {"X-Logplane-Error": "artifact_size_conflict"})
+        self.assertEqual(0, worker.exit_code)
+        self.assertEqual(["agent.registered", "task.started", "task.attempt_failed"],
+                         [event["topic"] for event in bus.published])
+        self.assertEqual("invalid_executor_output", bus.published[-1]["payload"]["failure_code"])
+
+    def test_refusal_of_a_valid_completion_is_not_reclassified_as_bad_output(self):
+        for status, headers in ((422, {}), (422, {"X-Logplane-Error": "other"}),
+                                (409, {"X-Logplane-Error": "artifact_size_conflict"})):
+            with self.subTest(status=status, headers=headers):
+                worker, bus = self.run_refused_completion(status, headers)
+                self.assertEqual(1, worker.exit_code)
+                self.assertNotIn("task.attempt_failed", [event["topic"] for event in bus.published])
 
     def test_dependency_references_are_resolved_for_the_executor(self):
         completion = {

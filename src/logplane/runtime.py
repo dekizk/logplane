@@ -16,6 +16,7 @@ from typing import Callable, Iterable, Optional, Union
 import httpx
 
 from logplane.client import BusClient
+from logplane.event_validation import ArtifactSizeConflict
 from logplane.executors import (
     AssignmentContext,
     Blocked,
@@ -1017,13 +1018,23 @@ class WorkerRuntime:
                 payload = {**lifecycle, "summary": outcome.summary}
                 if fields["result"]:
                     payload["result"] = fields["result"]
-                self._publish_while_owned(
-                    assignment_id,
-                    "task.completed",
-                    payload,
-                    caused_by=assignment.assignment_event_id,
-                    idempotency_key=f"completed:{assignment_id}",
-                )
+                try:
+                    self._publish_while_owned(
+                        assignment_id,
+                        "task.completed",
+                        payload,
+                        caused_by=assignment.assignment_event_id,
+                        idempotency_key=f"completed:{assignment_id}",
+                    )
+                except ArtifactSizeConflict:
+                    # Only the bus can compare this result with prior events.
+                    # The refused completion was rolled back, so it is safe to
+                    # report one failure under the same ownership fence.
+                    self._publish_attempt_failed(
+                        assignment, lifecycle,
+                        PermanentFailure("invalid_executor_output",
+                                         "invalid result: artifact size conflicts with an earlier event"),
+                    )
                 return
 
             if isinstance(outcome, Blocked):
@@ -1269,6 +1280,9 @@ class WorkerRuntime:
                 self._write_confirmed()
                 return sent
             except httpx.HTTPStatusError as exc:
+                if (topic == "task.completed" and exc.response.status_code == 422
+                        and exc.response.headers.get("X-Logplane-Error") == ArtifactSizeConflict.code):
+                    raise ArtifactSizeConflict("artifact size conflict") from exc
                 if 400 <= exc.response.status_code < 500:
                     self.log(
                         f"[{self.name}] bus rejected {topic} with "

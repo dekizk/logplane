@@ -35,6 +35,12 @@ class EventValidationError(ValueError):
     """A known event does not satisfy its versioned contract."""
 
 
+class ArtifactSizeConflict(EventValidationError):
+    """An otherwise valid reference contradicts another event in this log."""
+
+    code = "artifact_size_conflict"
+
+
 class IdempotencyConflict(ValueError):
     """An idempotency key was reused for a different logical request."""
 

@@ -4,7 +4,9 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +16,7 @@ from logplane.cli import main
 from logplane.pm_agent import plan_next_emission
 from logplane.projection_store import load_projection, save_projection
 from logplane.recovery import RecoveryError, audit, backup, restore, verify_bundle
+from logplane.telemetry import ProducerIdentity
 
 
 class RecoveryTests(unittest.TestCase):
@@ -113,6 +116,129 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(before, bus.fetch_after(0, None))
         for file in (self.bundle / 'events.db', self.bundle / 'manifest.json'):
             self.assertEqual(0o600, file.stat().st_mode & 0o777)
+
+    def test_cross_event_size_conflict_rolls_back_task_and_keeps_backup_usable(self):
+        before = bus.fetch_after(0, None)
+        conflict = {**self.ref, 'size_bytes': self.ref['size_bytes'] + 1}
+        with self.assertRaisesRegex(bus.EventValidationError, 'conflicting sizes'):
+            bus.append_event('task.created', 'human', {
+                'title': 'bad size', 'context': {'data': [{'artifact_ref': conflict}]},
+            }, correlation_id='another-flow', idempotency_key='next-task')
+        self.assertEqual(before, bus.fetch_after(0, None))
+        # The same bytes can have different metadata, and an ordinary file
+        # checksum does not make a claim about stored artifact bytes.
+        payload = {'title': 'fixed', 'context': {
+            'artifact': {**self.ref, 'kind': 'input', 'media_type': 'text/markdown'},
+            'file_info': {'file': 'note.txt', 'sha256': self.ref['sha256'], 'size_bytes': 99},
+        }}
+        event = bus.append_event('task.created', 'human', payload, idempotency_key='next-task')
+        self.assertEqual(2, event['payload']['task_id'])
+        self.assertEqual(event, bus.append_event('task.created', 'human', payload,
+                                                 idempotency_key='next-task'))
+        # Neither backup nor restore should have to trust a disposable index.
+        with bus.db() as conn:
+            conn.execute('DELETE FROM artifact_sizes')
+        self.assertEqual(1, backup(self.database, self.bundle, [self.store.root])['artifact_count'])
+        restored = self.root / 'restored'
+        restore(self.bundle, restored)
+        with patch.object(bus, 'DB_PATH', restored / 'events.db'):
+            with self.assertRaisesRegex(bus.EventValidationError, 'conflicting sizes'):
+                bus.append_event('custom.retry', 'other', {'artifact': conflict})
+            self.assertEqual(3, len(bus.fetch_after(0, None)))
+
+    def test_historical_size_conflict_still_stops_recovery_at_the_bad_event(self):
+        self._insert_historical('custom.old', {'ref': {**self.ref, 'size_bytes': 0}})
+        with bus.db() as conn:
+            conn.execute('DROP TABLE artifact_sizes')
+        before = bus.fetch_after(0, None)
+        with self.assertRaisesRegex(bus.EventValidationError, 'event #3: conflicting sizes.*event #2'):
+            bus.init_db()
+        self.assertEqual(before, bus.fetch_after(0, None))
+        with bus.db() as conn:
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='artifact_sizes'").fetchone())
+        with self.assertRaisesRegex(RecoveryError, 'event 3: conflicting sizes'):
+            backup(self.database, self.bundle, [self.store.root])
+
+    def test_backfill_indexes_valid_children_even_inside_malformed_legacy_metadata(self):
+        other = self.store.put_text('nested', kind='data')
+        self._insert_historical('custom.legacy', {
+            **self.ref, 'size_bytes': True, 'child': [{'artifact': other}],
+        })
+        with bus.db() as conn:
+            conn.execute('DROP TABLE artifact_sizes')
+        bus.init_db()
+        bus.init_db()
+        with self.assertRaisesRegex(bus.EventValidationError, 'event #3'):
+            bus.append_event('custom.new', 'test', {'artifact': {**other, 'size_bytes': 0}})
+        with self.assertRaisesRegex(RecoveryError, 'event 3'):
+            audit(self.database, [self.store.root])
+
+    def test_pm_copy_exception_cannot_hide_a_new_conflicting_size(self):
+        old = {'task_id': 2, 'title': 'old', 'context': {'sha256': 'a' * 64}}
+        self._insert_historical('task.created', old)
+        bus.rebuild_task_index()
+        with self.assertRaisesRegex(bus.EventValidationError, 'conflicting sizes'):
+            bus.append_event('task.assigned', 'pm', {
+                'task_id': 2, 'assignment_id': 'task:2:attempt:1', 'attempt': 1,
+                'assignee': 'alice', 'worker_instance_id': 'w', 'context': old['context'],
+                'extra': {'artifact': {**self.ref, 'size_bytes': 0}},
+            }, caused_by=3)
+
+    def test_racing_publishers_can_commit_only_one_size_per_digest(self):
+        barrier = threading.Barrier(6)
+
+        def publish(i):
+            ref = {**self.ref, 'sha256': 'b' * 64, 'size_bytes': i % 2}
+            barrier.wait(timeout=5)
+            try:
+                bus.append_event('custom.race', f'actor-{i}', {'items': [ref]})
+            except bus.EventValidationError:
+                return False
+            return True
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            self.assertEqual(3, sum(pool.map(publish, range(6))))
+        events = bus.fetch_after(0, ['custom.race'])
+        self.assertEqual(3, len(events))
+        self.assertEqual(1, len({e['payload']['items'][0]['size_bytes'] for e in events}))
+
+    def test_no_partial_claims_after_a_conflict_or_late_rollback(self):
+        fresh = self.store.put_text('new', kind='input')
+        wrong = {**fresh, 'size_bytes': 0}
+        with self.assertRaisesRegex(bus.EventValidationError, 'conflicting sizes'):
+            bus.append_event('custom.multi', 'writer', {
+                'refs': [{**self.ref, 'size_bytes': 0}, wrong],
+            })
+        # Interrupt the same transaction after validation but before commit.
+        with patch('logplane.bus._append_model_usage', side_effect=RuntimeError('interrupted')):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                bus.append_event('telemetry.model.completed', 'worker', {
+                    'task_id': 1, 'assignment_id': 'a1', 'worker_instance_id': 'w',
+                    'invocation_id': 'm1', 'model': 'fixture', 'provider': 'local',
+                    'duration_ms': 1, 'artifacts': [wrong],
+                }, caused_by=self.task['id'], producer=ProducerIdentity('test', 'w').to_dict())
+        self.assertEqual(2, len(bus.fetch_after(0, None)))
+        bus.append_event('custom.corrected', 'writer', {'artifact': fresh})
+        self.assertEqual(2, backup(self.database, self.bundle, [self.store.root])['artifact_count'])
+
+    def test_conflicting_model_artifact_rolls_back_telemetry_and_usage_together(self):
+        payload = {
+            'task_id': 1, 'assignment_id': 'a1', 'worker_instance_id': 'w',
+            'invocation_id': 'm1', 'model': 'fixture', 'provider': 'local',
+            'duration_ms': 1, 'usage': {'cost_usd': 0.05},
+            'artifacts': [{**self.ref, 'size_bytes': 0}],
+        }
+        options = dict(caused_by=self.task['id'], idempotency_key='call-one',
+                       producer=ProducerIdentity('test', 'w').to_dict())
+        with self.assertRaisesRegex(bus.EventValidationError, 'conflicting sizes'):
+            bus.append_event('telemetry.model.completed', 'worker', payload, **options)
+        self.assertEqual([], bus.fetch_after(2, None))
+        payload['artifacts'] = [self.ref]
+        event = bus.append_event('telemetry.model.completed', 'worker', payload, **options)
+        self.assertEqual(event, bus.append_event('telemetry.model.completed', 'worker', payload, **options))
+        self.assertEqual(['telemetry.model.completed', 'workflow.usage_recorded'],
+                         [e['topic'] for e in bus.fetch_after(2, None)])
 
     def test_missing_and_corrupt_artifacts_fail_closed(self):
         self.assertFalse(audit(self.database, [])['ok'])

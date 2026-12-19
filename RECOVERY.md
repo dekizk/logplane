@@ -46,9 +46,24 @@ references. Missing or corrupt referenced bytes still prevent a backup.
 
 The bus refuses new ambiguous digest objects before commit. A historical
 bare `{"sha256": "..."}`, malformed reference, conflicting sizes or unreadable
-event JSON stops recovery with the event ID. Preserve the database and all
-artifact stores for inspection; do not edit history or delete files to bypass
-the check.
+event JSON stops recovery with the event ID.
+
+**One digest, one size per database.** The first committed artifact reference
+sets its byte count across all topics, workflows and publishers. A later
+reference may change the kind or media type, but not the size. Ordinary file
+checksums do not reserve a size. The bus does not open the artifact store
+on append. Use the storage audit or a verified backup to check that the
+referenced bytes are present and correct.
+
+On first upgrade the bus builds a disposable size index from complete, valid
+references in log order. Normal restarts reuse it. If two valid references
+disagree, startup names both events and rolls back the migration. Preserve the
+database and stores, keep writers stopped, and run the read-only storage audit.
+Inspect a verified backup in a separate directory before resuming; do not
+edit events, remove files or drop the index to bypass a conflict. Older
+writers cannot maintain this index and must not write to the upgraded database.
+Recovery always scans the events independently, including malformed legacy
+metadata skipped during indexing.
 
 **Nothing is deleted.** A file absent from this event prefix may be about to be
 published, or referenced by another database sharing the store. Age alone is
@@ -101,8 +116,9 @@ logplane restore ./backups/checkpoint-001 ./recovered-bus
 
 `./recovered-bus` must not already exist, even as an empty directory. No existing
 config or running HTTP server is needed. Verification occurs before creating the
-destination; copied bytes are checked again. Derived identity/adoption/supersession
-indexes are rebuilt, coordination snapshots discarded, and full replay checked.
+destination; copied bytes are checked again. Restore rebuilds the task,
+adoption, supersession and artifact size indexes, discards coordination
+snapshots and checks full replay.
 Successful output contains `events.db`, referenced `artifacts`, and a restore
 manifest. A restore manifest is not a new backup manifest: use `backup` to
 produce another verified bundle. The original database and bundle are untouched.

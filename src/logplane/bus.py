@@ -30,6 +30,7 @@ from starlette.concurrency import run_in_threadpool
 from logplane.event_validation import (
     CURRENT_SCHEMA_VERSION,
     MAX_CORRELATION_ID_LENGTH,
+    ArtifactSizeConflict,
     EventValidationError,
     IdempotencyConflict,
     _is_nonnegative_int,
@@ -40,7 +41,7 @@ from logplane.event_validation import (
 )
 
 from logplane.approvals import ApprovalHistory, approval_deadline, current_owner
-from logplane.artifacts import ArtifactError, collect_artifact_refs
+from logplane.artifacts import ArtifactError, collect_artifact_refs, iter_artifact_refs
 from logplane.legacy import check_legacy_environment
 from logplane.projection import PROJECTION_TOPICS
 from logplane.scheduling import DEFAULT_TASK_PRIORITY
@@ -217,6 +218,7 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_usage_parent ON events(caused_by) "
             "WHERE topic = 'workflow.usage_recorded'"
         )
+        _init_artifact_sizes(conn)
         _repair_model_usage(conn)
         # This is a rebuildable uniqueness projection over immutable adoption
         # events. Unlike ordinary idempotency keys, an external origin is
@@ -294,6 +296,51 @@ def init_db() -> None:
                         """,
                         (supersedes_task_id, row["id"]),
                     )
+
+
+def _claim_artifact_size(conn: sqlite3.Connection, ref: dict[str, object], event_id: int) -> None:
+    """Both append and backfill hold BEGIN IMMEDIATE through this check and insert."""
+    digest, size = ref["sha256"], ref["size_bytes"]
+    first = conn.execute(
+        "SELECT size_bytes, first_event_id FROM artifact_sizes WHERE sha256=?", (digest,)
+    ).fetchone()
+    if first is None:
+        conn.execute(
+            "INSERT INTO artifact_sizes(sha256, size_bytes, first_event_id) VALUES (?,?,?)",
+            (digest, size, event_id),
+        )
+    elif first["size_bytes"] != size:
+        raise ArtifactSizeConflict(
+            f"conflicting sizes for artifact {digest}: event #{first['first_event_id']} "
+            f"declared {first['size_bytes']} bytes, got {size}"
+        )
+
+
+def _init_artifact_sizes(conn: sqlite3.Connection) -> None:
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_sizes'"
+    ).fetchone() is not None:
+        return
+    conn.execute(
+        "CREATE TABLE artifact_sizes (sha256 TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL, "
+        "first_event_id INTEGER NOT NULL) WITHOUT ROWID"
+    )
+    # Old writers did not maintain this index. Preserve unreadable legacy
+    # rows for the strict recovery audit; never guess between two valid sizes.
+    for row in conn.execute("SELECT id, payload FROM events ORDER BY id"):
+        try:
+            payload = json.loads(row["payload"])
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        try:
+            for ref in iter_artifact_refs(payload, skip_malformed=True):
+                _claim_artifact_size(conn, ref, row["id"])
+        except ArtifactSizeConflict as exc:
+            raise EventValidationError(
+                f"cannot index artifacts at event #{row['id']}: {exc}"
+            ) from exc
 
 
 def _create_task_identity(conn: sqlite3.Connection) -> None:
@@ -854,8 +901,9 @@ def _repair_model_usage(conn: sqlite3.Connection) -> None:
 def _check_embedded_artifacts(conn: sqlite3.Connection, event: dict) -> None:
     """Check the JSON recovery will see, before committing a new event."""
     payload = event["payload"]
+    refs: dict[str, dict[str, object]] = {}
     try:
-        collect_artifact_refs(payload, {})
+        collect_artifact_refs(payload, refs)
     except ArtifactError:
         if event["topic"] != "task.assigned" or event["actor"] != "pm":
             raise
@@ -884,7 +932,13 @@ def _check_embedded_artifacts(conn: sqlite3.Connection, event: dict) -> None:
             ):
                 raise
         remaining = {k: v for k, v in payload.items() if k not in ("context", "decisions")}
-        collect_artifact_refs(remaining, {})
+        # The verified originals were indexed at their own event IDs.
+        refs.clear()
+        collect_artifact_refs(remaining, refs)
+
+    # Keep cross-event conflicts outside the legacy-copy exception above.
+    for ref in refs.values():
+        _claim_artifact_size(conn, ref, event["id"])
 
 
 def append_event(
@@ -1259,6 +1313,9 @@ async def publish(req: PublishRequest) -> dict:
             req.correlation_id,
             req.producer,
         )
+    except ArtifactSizeConflict as exc:
+        raise HTTPException(status_code=422, detail=str(exc),
+                            headers={"X-Logplane-Error": exc.code}) from exc
     except EventValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except IdempotencyConflict as exc:

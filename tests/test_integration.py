@@ -88,6 +88,32 @@ class ExistingAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(["failed", "completed"], [t.status for t in cursor.state.tasks.values()])
         self.assertEqual([], reconcile(cursor.state, pm, cursor=cursor))
 
+    def test_cross_event_result_size_conflict_fails_the_attempt_without_losing_the_worker(self):
+        ref = {"sha256": "b" * 64, "size_bytes": 3, "kind": "data", "media_type": "text/plain"}
+        bus.append_event("custom.input", "source", {"artifact": ref})
+        bus.append_event("task.created", "human", {"title": "wrong size", "retry_policy": {"max_retries": 0}})
+        pm = DirectClient("pm")
+
+        def events():
+            cursor = initial_cursor(pm)
+            yield from reconcile(cursor.state, pm, cursor=cursor)
+
+        worker = WorkerRuntime(
+            DirectClient("alice"), name="alice", instance_id="alice-1",
+            executor=InProcessExecutor(lambda _: Completed("ok", {"artifact": {**ref, "size_bytes": 4}})),
+            heartbeat_seconds=100, log=lambda _: None,
+        )
+        worker.run(events())
+        self.assertEqual(0, worker.exit_code)
+        attempt, = bus.fetch_after(0, ["task.attempt_failed"])
+        self.assertFalse(attempt["payload"]["retryable"])
+        self.assertEqual("invalid_executor_output", attempt["payload"]["failure_code"])
+        self.assertNotIn(ref["sha256"], attempt["payload"]["reason"])
+        cursor = initial_cursor(pm)
+        failed, = reconcile(cursor.state, pm, cursor=cursor)
+        self.assertEqual("task.failed", failed["topic"])
+        self.assertEqual([], bus.fetch_after(0, ["task.completed", "agent.stopped", "task.assignment_expired"]))
+
     def test_active_task_cancellation_reaches_adapter_and_terminal_log(self):
         root = bus.append_event(
             "task.created",

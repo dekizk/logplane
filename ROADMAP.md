@@ -110,9 +110,9 @@ Hermes notes also record credential-free coordination trials.
 
 ## v0.16.0 — reliability hardening (in progress)
 
-**Release on hold.** Close the remaining combined-review items below before
-the candidate soak. The Copycheck pilot and overnight run follow the v0.16.0
-release.
+**Release on hold.** The combined-review fixes are implemented. The release
+candidate still needs verification and a clean eight-hour soak before tagging.
+The Copycheck pilot and overnight run follow the v0.16.0 release.
 
 ### First pass — implemented, not release sign-off
 
@@ -169,7 +169,7 @@ Add a failing regression for each case, then verify the fix on the combined bran
   Clarify the [upgrade guidance](RECOVERY.md#upgrading-model-usage-accounting):
   a v0.15.1 sink can retry a differing receipt for reported-only cost and get
   HTTP 409; the original charge must remain recorded exactly once.
-- [ ] **Reject conflicting sizes across events.** A second size for an
+- [x] **Reject conflicting sizes across events.** A second size for an
   existing artifact digest must not enter history and break backup. Verify
   rollback, concurrent writes and restore; matching references still deduplicate.
 
@@ -208,6 +208,14 @@ existing null receipt unchanged.
 With a local Hermes stand-in, the smoke-test display and receipt also
 agreed on a reported $0.05, a reported zero, a fallback $0.15 estimate,
 and an unreported cost for malformed text.
+
+Local [artifact size check](RECOVERY.md#file-checksums-and-stored-artifacts):
+in 100 six-writer races, all 300 matching writes committed and 300 conflicting
+writes rolled back. Process exits during append and index creation left no
+partial claims. A valid v0.15.1 log upgraded and restored unchanged; an
+already conflicting one stopped with both event IDs. Over HTTP, a single
+stand-in worker failed one conflicting result, completed the next task and
+lost no leases. The verified backup and restore contained one artifact.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 

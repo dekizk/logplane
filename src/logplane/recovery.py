@@ -257,7 +257,8 @@ def restore(bundle, destination):
     try:
         bus.DB_PATH = destination / 'events.db'
         with bus.db() as conn:
-            for table in ('coordination_snapshot', 'task_identity', 'external_origin_claims', 'task_supersession_claims'):
+            for table in ('coordination_snapshot', 'task_identity', 'external_origin_claims',
+                          'task_supersession_claims', 'artifact_sizes'):
                 conn.execute(f'DROP TABLE IF EXISTS {table}')
         bus.init_db()
     finally:

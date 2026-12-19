@@ -292,10 +292,9 @@ failure does not spin: the PM immediately reconciles it to terminal
 `task.failed`. Blocking for a human decision does not consume the retry
 budget.
 
-If a result contains a malformed artifact reference or any executor outcome
-contains text that cannot be encoded as UTF-8, the worker reports
-`invalid_executor_output` instead of publishing the bad outcome. Oversized
-inline results retain `result_too_large`.
+The worker reports `invalid_executor_output` for a malformed artifact
+reference, an artifact size that contradicts an earlier event, or invalid
+UTF-8 in an outcome. Oversized inline results retain `result_too_large`.
 Both are permanent attempt failures: the worker stays available and no
 automatic retry runs. Fix the adapter and [check its output](integration.md#adapter-checks)
 before requesting a manual retry.
@@ -404,9 +403,13 @@ Repeated failures do not extend it. A successful heartbeat or lifecycle write
 clears it; an idle event stream alone does not start it. Detection starts
 when a write reports failure, not at the instant the network goes down.
 A write the bus *refuses* (a 4xx answer, such as a bad token) is not an
-outage and does not use the timer: the worker stops at once, whether the
-refused write was a heartbeat or a lifecycle event, and with or without a
-timeout set.
+outage and does not use the timer. The worker stops at once except for one
+specific refusal: HTTP 422 with `X-Logplane-Error: artifact_size_conflict`
+on `task.completed`. Only the bus can check an output against earlier
+events. In that case the worker reports a permanent attempt failure if it
+still owns the task. An unmarked 422 or a refused failure report still
+stops the worker.
+
 The timeout must be at least twice the worker's heartbeat interval (10
 seconds with the default 5-second heartbeat); a shorter value is refused at
 start-up, because the timer would run out before a retry was even sent. That
@@ -437,7 +440,7 @@ why they stopped in their exit status:
 | --- | --- |
 | 0 | it was asked to: Ctrl-C, or a replacement instance with the same name registered |
 | 75 | it could not reach the bus: the disconnect timeout ran out, or it could not read the log to check an incoming assignment |
-| 1 | of another failure: the bus refused a heartbeat or lifecycle write (a 4xx answer), an assignment could not be resolved safely, or an executor or its hook [ignored cancellation](#cancellation-and-deadlines) |
+| 1 | of another failure: the bus refused a heartbeat or lifecycle write (except the artifact conflict above), an assignment could not be resolved safely, or an executor or its hook [ignored cancellation](#cancellation-and-deadlines) |
 
 The second cause of 75 does not wait for the timeout and applies whether or
 not one is set: a worker that cannot verify an incoming assignment stops at

@@ -8,7 +8,7 @@ import os
 import stat
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from logplane.limits import MAX_ARTIFACT_BYTES
 
@@ -81,6 +81,20 @@ def collect_artifact_refs(
             not isinstance(ref, dict) or not _REF_FIELDS.issubset(ref) for ref in entries
         ):
             raise ArtifactError("telemetry artifacts must be an array of complete references")
+    for ref in iter_artifact_refs(payload):
+        digest = str(ref["sha256"])
+        previous = refs.get(digest)
+        if previous is not None and previous["size_bytes"] != ref["size_bytes"]:
+            raise ArtifactError("conflicting sizes for one artifact digest")
+        refs[digest] = ref
+
+
+def iter_artifact_refs(
+    payload: dict, *, skip_malformed: bool = False,
+) -> Iterator[dict[str, object]]:
+    """Visit every reference. Only index backfill may skip malformed legacy
+    metadata; valid siblings and children must still be indexed.
+    """
     pending: list[tuple[object, bool]] = [(payload, False)]
     while pending:
         item, declared = pending.pop()
@@ -88,15 +102,16 @@ def collect_artifact_refs(
             pending.extend((child, declared) for child in item if isinstance(child, (dict, list)))
         elif isinstance(item, dict):
             if _REF_FIELDS.issubset(item):
-                ref = validate_artifact_ref({key: item[key] for key in _REF_FIELDS})
-                digest = str(ref["sha256"])
-                previous = refs.get(digest)
-                if previous is not None and previous["size_bytes"] != ref["size_bytes"]:
-                    raise ArtifactError("conflicting sizes for one artifact digest")
-                refs[digest] = ref
-            elif declared and {"size_bytes", "media_type", "kind"}.issubset(item):
+                try:
+                    ref = validate_artifact_ref({key: item[key] for key in _REF_FIELDS})
+                except ArtifactError:
+                    if not skip_malformed:
+                        raise
+                else:
+                    yield ref
+            elif not skip_malformed and declared and {"size_bytes", "media_type", "kind"}.issubset(item):
                 raise ArtifactError("artifact reference is missing sha256")
-            elif "sha256" in item and (declared or not _file_checksum(item)):
+            elif not skip_malformed and "sha256" in item and (declared or not _file_checksum(item)):
                 missing = ", ".join(sorted(_REF_FIELDS.difference(item)))
                 raise ArtifactError(
                     f"ambiguous sha256 object: missing {missing}; supply a complete artifact "

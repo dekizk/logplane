@@ -775,6 +775,21 @@ class BusApiTests(unittest.TestCase):
         self.assertEqual(1, accepted.json()["id"])
         self.assertEqual(accepted.json(), self.client.post("/events", json=event).json())
 
+    def test_cross_event_artifact_size_refusal_has_a_machine_readable_code(self):
+        ref = {"sha256": "a" * 64, "size_bytes": 14, "kind": "result", "media_type": "text/plain"}
+        original = self.client.post("/events", json={
+            "topic": "custom.reference", "actor": "source", "payload": {"artifact": ref},
+        })
+        self.assertEqual(200, original.status_code)
+        response = self.client.post("/events", json={
+            "topic": "custom.reference", "actor": "other",
+            "payload": {"artifact": {**ref, "size_bytes": 15}},
+        })
+        self.assertEqual(422, response.status_code)
+        self.assertEqual("artifact_size_conflict", response.headers.get("X-Logplane-Error"))
+        self.assertIn("event #1", response.json()["detail"])
+        self.assertEqual([original.json()], self.client.get("/events").json())
+
     def test_query_validation_still_translates_errors_to_http_422(self):
         for route in ("/events", "/events/stream"):
             with self.subTest(route=route):
