@@ -158,3 +158,40 @@ What it shows:
 What it does not show: memory use was not recorded, the laptop was kept awake
 throughout, and the workers were stand-ins. A night of real agents under
 standing approval rules is a separate trial.
+
+## Hardening branch overnight soak, 2026-12-19 to 2026-12-20
+
+**Passed all five checks.** On development commit `019743b`, all 1,022 tasks
+were assigned, started and completed exactly once. No task expired, failed
+or blocked. The dependency references matched the planned graph, and the
+final result counted all 1,000 leaves and summed them to 500,500.
+
+The trial ran on macOS 26.2 (arm64), CPython 3.13.7, from a pinned source
+copy. The [December 2 run](#overnight-soak-on-real-hardware-2026-12-02)
+used the same trial script and parameters: four single-slot stand-ins, one
+root, 1,000 leaves, 20 joins and one final task. No model calls were made.
+
+```sh
+caffeinate -i python -u scripts/fanout_trial.py --tasks 1000 --join-size 50 \
+  --workers 4 --capacity 1 --work-seconds 112 --timeout 36000 --output DIR
+```
+
+| Measure | Dec 2 · v0.15.1 (`9f532e3`) | Dec 19–20 · `019743b` |
+|---|---:|---:|
+| Submission | 3.51 s | 6.53 s |
+| First assignment to final completion | 28,803.90 s | 28,822.45 s |
+| Completion to next assignment, median / p95 / max | 14 / 35 / 106 ms | 14 / 47 / 105 ms |
+| Assignment to start, median / max | 22 / 176 ms | 18 / 192 ms |
+| Planning pass with 1,017 tasks open, all slots busy / after next completion | 0.888 / 4.046 ms | 0.974 / 4.602 ms |
+| Events / heartbeats | 27,021 / 22,924 | 26,453 / 22,356 |
+| Longest heartbeat gap | 5.15 s | 5.61 s |
+| HTTP requests (all 200) / stream connections | 59,457 / 5 | 55,509 / 5 |
+
+Rechecking both event logs reproduced the five results. The 568-event
+difference consists entirely of heartbeats. Total runtime rose by 18.55 s
+over eight hours. Submission and p95 refill time were higher; one run per
+version cannot establish why.
+
+This is a **development baseline**, not release sign-off. It predates the
+approval-rule, cancellation-handoff and aggregate-cost fixes. Exercise those
+cases separately and repeat the clean soak on the frozen candidate.

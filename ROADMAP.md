@@ -110,9 +110,9 @@ Hermes notes also record credential-free coordination trials.
 
 ## v0.16.0 — reliability hardening (in progress)
 
-**Release on hold.** The three final-review fixes are implemented. Verify
-them together, then freeze and test the candidate and run a clean eight-hour
-soak before tagging.
+**Release on hold.** The three final-review fixes are implemented. Close
+the worker liveness gap found in the combined review before freezing the
+candidate. Test the frozen build and run a clean eight-hour soak before tagging.
 The Copycheck pilot and overnight run follow the v0.16.0 release.
 
 ### First pass — implemented, not release sign-off
@@ -248,6 +248,34 @@ backup/restore preserved the exact total including the cent. Late charges
 also fenced a stale delivery without reusing its attempt ID.
 Two overflow histories written on Python 3.11 (v0.15.1 and `6b62195`)
 replayed on 3.13 with identical scheduling decisions and no event changes.
+
+### Combined review of `b79df6b` — before freezing a candidate
+
+Local checks: 844 tests passed with one Starlette deprecation warning.
+Ruff and the configured mypy checks passed. The same development wheel
+built from the source distribution passed installed-package checks on
+macOS with CPython 3.11 (direct dependency minimums), 3.13 and 3.14.
+The Python walkthrough returned `4 words` in all three environments.
+The package still reports 0.15.1; repeat the checks on the versioned build.
+
+The [December 19–20 development soak](benchmarks/PLANNING_RESULTS.md#hardening-branch-overnight-soak-2026-12-19-to-2026-12-20)
+passed all five checks on `019743b`. It predates the three fixes above and
+does not count as the candidate soak.
+
+- [ ] **Blocker: a worker can keep a slot occupied after its executor exits.**
+  In separate two-task SQLite trials, `SystemExit(2)` and an exception whose
+  `__str__` raised both left task one started and task two waiting.
+  The worker forgot the assignment and cancelled its timeout but continued
+  heartbeating. Require a single failure receipt or worker retirement on
+  unexpected assignment-thread exit. Verify the next task can run, replay
+  agrees and a revoked attempt cannot publish a late failure.
+- [ ] **Follow-up: non-monetary telemetry totals.** Two accepted durations
+  of `1e308` ms produce `Infinity` in workflow JSON. Large integer token
+  counts lose precision or overflow during float conversion. Keep integer
+  counts exact and make duration overflow explicit in strict JSON. The USD
+  overflow fix is independent of this reporting issue.
+
+Both cases also reproduced on the branch base, `a384661`.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 
