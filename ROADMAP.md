@@ -54,7 +54,7 @@ Every version should preserve these constraints:
 10. **Evidence-driven scope.** Real integrations and failure trials should
     determine which orchestration features are built next.
 
-## Current implementation — v0.15.1
+## Current implementation — v0.16.0
 
 The project already provides the core mechanics needed for a local event-driven
 agent control plane:
@@ -108,11 +108,11 @@ effect receivers, budget wording, and release validation.
 Evidence is recorded in the CLI, HTTP, and Hermes example trial notes; the
 Hermes notes also record credential-free coordination trials.
 
-## v0.16.0 — reliability hardening (in progress)
+## v0.16.0 — reliability hardening (release candidate)
 
-**Release on hold.** The combined-review fixes are implemented. Prepare
-and freeze the candidate, run the release checks and targeted trials, then
-run a clean eight-hour soak on that exact build before tagging.
+**Not yet published.** The [candidate](RELEASE_NOTES.md#v0160) needs
+release checks, CI, targeted trials and a clean eight-hour soak on the
+same commit before tagging. Repeat the checks if the release code changes.
 The Copycheck pilot and overnight run follow the v0.16.0 release.
 
 ### First pass — implemented, not release sign-off
@@ -256,7 +256,7 @@ Ruff and the configured mypy checks passed. The same development wheel
 built from the source distribution passed installed-package checks on
 macOS with CPython 3.11 (direct dependency minimums), 3.13 and 3.14.
 The Python walkthrough returned `4 words` in all three environments.
-The package still reports 0.15.1; repeat the checks on the versioned build.
+That development build still reported 0.15.1; repeat the checks on the versioned build.
 
 The [December 19–20 development soak](benchmarks/PLANNING_RESULTS.md#hardening-branch-overnight-soak-2026-12-19-to-2026-12-20)
 passed all five checks on `019743b`. It predates the three fixes above and
@@ -300,9 +300,10 @@ checks, not sign-off on a versioned release build.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 
-- [ ] Update version metadata and release notes, freeze the candidate commit,
-  then run the [release checks](COMPATIBILITY.md#running-the-release-checks)
-  and CI against that candidate. Do not push a version tag yet.
+- [x] Update version metadata and release notes and freeze the candidate commit.
+- [ ] Run the [release checks](COMPATIBILITY.md#running-the-release-checks)
+  against the frozen candidate.
+- [ ] Verify GitHub CI against that commit. Do not push a version tag yet.
 - [ ] Run targeted interruption, approval, budget, replay and backup/restore
   trials separately. Intentional worker losses would invalidate the clean
   soak's no-expiry check.

@@ -117,8 +117,9 @@ supported interpreter such as `python3.11`.
 
 To run repository examples or develop Logplane, use a separate source
 checkout instead. The default branch contains development changes. For
-examples matching an installed release, use its tag when cloning (for
-example, `git clone --branch v0.15.1 https://github.com/dekizk/logplane.git`).
+examples matching an installed release, use its tag when cloning. For
+example, if `logplane --version` reports `0.15.1`, use
+`git clone --branch v0.15.1 https://github.com/dekizk/logplane.git`.
 
 ```sh
 git clone https://github.com/dekizk/logplane.git
@@ -362,7 +363,9 @@ including the approval-gate and fan-out trials.
 logplane was called agent-bus before v0.13.0; if you used it under that name,
 follow the [migration steps](https://github.com/dekizk/logplane/blob/main/RELEASE_NOTES.md#migrating-from-agent-bus).
 
-Current release: **v0.15.1**, tool-call approvals and recovery from outages, limits and stopped workers. See the
+This source tree targets **v0.16.0**, with fixes for interrupted work,
+tool approvals, usage accounting and artifact recovery. Check
+[PyPI](https://pypi.org/project/logplane/) for published versions. See the
 [release notes](https://github.com/dekizk/logplane/blob/main/RELEASE_NOTES.md) and the [roadmap](https://github.com/dekizk/logplane/blob/main/ROADMAP.md) for the path to
 v1.0. Licensed under the [MIT License](https://github.com/dekizk/logplane/blob/main/LICENSE). Copyright (c) 2026 deki. See
 [credits and acknowledgements](https://github.com/dekizk/logplane/blob/main/CONTRIBUTORS.md).

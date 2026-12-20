@@ -1,5 +1,66 @@
 # Release notes
 
+## v0.16.0
+
+This version focuses on recovering interrupted work without repeating finished
+tasks, reusing stale approvals or losing reported usage. Event schema v2 and
+executor protocol v1 remain in use.
+
+**Before upgrading:** stop submitters, workers, the coordinator and other
+writers. Make and [verify a backup](RECOVERY.md#create-and-verify-a-complete-bundle).
+Upgrade the components together. Start the bus first, inspect the log, then
+start the matching coordinator and fresh workers. Do not point older writers
+at the upgraded database. For rollback, restore the pre-upgrade backup into
+a separate directory with the matching old version.
+
+### Coordination and worker recovery
+
+- When a pause wins a race with a decision request, failure or dependency
+  failure, the coordinator can issue the still-needed event after resume.
+- A worker rechecks ownership before starting an executor. If a revoked
+  executor or its cancellation hook remains stuck beyond the grace period,
+  the worker retires instead of continuing to advertise unusable capacity.
+- Invalid results, including malformed artifact references, fail the attempt
+  without taking down a healthy worker. An in-process agent calling
+  `sys.exit()` follows the [executor exception policy](docs/integration.md).
+  If an unexpected error interrupts a lifecycle write, the worker stops and
+  the coordinator recovers from committed events. External effects still
+  need retry-stable identities.
+
+### Tool approvals
+
+- New requests carry their wait limit and the observed rules revision.
+  The bus checks the revision when recording the first decision or request.
+  An unanswered request can expire; `approval.expired` is now a known topic.
+- A timely human answer still applies to the same call on the same active
+  attempt after the wait window or a rule change. A late live poll cannot
+  grant access. A worker must still own the attempt to act on an allow.
+  See [approval events and legacy fields](docs/events.md#additive-fields-and-historical-rows).
+
+### Usage, budgets and upgrades
+
+- The bus commits a terminal workflow model event and its usage receipt
+  together. Startup and restore can append missing receipts from older
+  histories. Existing events are not rewritten. Check the workflow before
+  resuming: recovered usage may exhaust its budget. An older worker's
+  conflicting second write can return HTTP 409; [verify the original receipt](RECOVERY.md#upgrading-model-usage-accounting).
+- New cost-limited assignments use `cost_arithmetic: "decimal_v1"`. An
+  ambiguous legacy admission without sufficient completion evidence stops
+  scheduling across the database for [operator review](RECOVERY.md#legacy-cost-admission-review).
+- Cost reporting skips null fields but preserves zero. Integer token totals
+  retain precision. If a total cannot be displayed, [operator views](docs/operations.md#agent-limits-and-workflow-budgets)
+  mark the bounded number with a corresponding `*_overflow` flag. Budget
+  admission uses the exact amount, not the displayed value.
+
+### Artifact compatibility
+
+The bus distinguishes file checksums from stored artifacts. Use
+`file_sha256` for a standalone checksum; an artifact needs its full reference.
+The first reference fixes a digest's byte size across the database. A
+conflicting write is refused. On upgrade, conflicting historical sizes stop
+the index build and identify both events. Preserve the log and follow the
+[storage audit and recovery guidance](RECOVERY.md#file-checksums-and-stored-artifacts).
+
 ## v0.15.1 — 2026-12-02
 
 Faster planning, reused connections to the bus, and event streams that recover

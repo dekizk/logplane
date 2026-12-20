@@ -97,7 +97,7 @@ worker failures.
 4. Start the bus to run transactional migrations, then PM/workers; verify
    doctor, pending work, and representative task/workflow output.
 
-For the v0.16.0 development branch, upgrade the bus before starting the
+For v0.16.0, upgrade the bus before starting the
 matching workers. New approval requests carry their wait limit and the
 [observed rules revision](docs/events.md#additive-fields-and-historical-rows).
 Older requests without these fields remain readable. Model usage is now
@@ -105,7 +105,8 @@ committed by the bus. Startup can append
 [missing usage receipts](RECOVERY.md#upgrading-model-usage-accounting).
 Review the [legacy cost admission checks](RECOVERY.md#legacy-cost-admission-review)
 and [checksum rules](RECOVERY.md#file-checksums-and-stored-artifacts) before
-resuming existing integrations. These are not features of the v0.15.1 wheel.
+resuming existing integrations. See the [v0.16.0 release notes](RELEASE_NOTES.md#v0160)
+for changed validation and reporting behaviour.
 
 Indexes may be rebuilt and incompatible snapshots discarded. These operations
 must not rewrite original events. Downgrading binaries over an upgraded live
