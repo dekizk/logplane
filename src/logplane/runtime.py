@@ -93,6 +93,18 @@ def _refusal_status(exc: Optional[BaseException]) -> Optional[int]:
     return None
 
 
+def _executor_error_reason(source: str, exc: BaseException) -> str:
+    reason = f"{source} raised {type(exc).__name__}"
+    if not isinstance(exc, Exception):
+        # Exit and cancellation signals can carry arbitrary application data.
+        return reason
+    try:
+        return f"{reason}: {exc}"
+    except BaseException:
+        # An adapter's exception formatter is itself user code.
+        return reason
+
+
 class WorkerRuntime:
     """Own bus plumbing while delegating actual work to an Executor.
 
@@ -988,9 +1000,11 @@ class WorkerRuntime:
                         return
                     phase = _PHASE_EXECUTING
                     outcome = ensure_outcome(execute(assignment))
-                except Exception as exc:
+                except BaseException as exc:
+                    # This is a pool thread, not run()'s signal handler. Even
+                    # sys.exit() here ends only the call, not the worker.
                     source = "executor" if phase == _PHASE_EXECUTING else "execution setup"
-                    reason = f"{source} raised {exc.__class__.__name__}: {exc}"
+                    reason = _executor_error_reason(source, exc)
                     if self.unexpected_exceptions_retryable:
                         outcome = RetryableFailure("executor_exception", reason)
                     else:
@@ -1062,6 +1076,23 @@ class WorkerRuntime:
                 return
 
             self._publish_attempt_failed(assignment, lifecycle, outcome)
+        except BaseException as exc:
+            # The pool stores uncaught errors on the Future. Forgetting it
+            # while still heartbeating would strand this assignment forever.
+            # A lifecycle write may already have committed: do not invent a
+            # second outcome. Let the coordinator recover from the log.
+            with self._lock:
+                if (self.stop_event.is_set() or assignment_id not in self._owned
+                        or assignment_id in self._abandoned):
+                    return
+                self._stopping_on_failure(exc)
+                self._accepting = False
+                self.stop_event.set()
+            self.stop()
+            self.log(
+                f"[{self.name}] unexpected {type(exc).__name__} while handling "
+                f"{assignment_id}; stopping this worker"
+            )
         finally:
             with self._lock:
                 abandoned = assignment_id in self._abandoned

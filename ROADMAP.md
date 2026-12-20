@@ -110,9 +110,10 @@ Hermes notes also record credential-free coordination trials.
 
 ## v0.16.0 — reliability hardening (in progress)
 
-**Release on hold.** The three final-review fixes are implemented. Close
-the worker liveness gap found in the combined review before freezing the
-candidate. Test the frozen build and run a clean eight-hour soak before tagging.
+**Release on hold.** The three final-review fixes and the worker liveness
+fix are implemented. Resolve or explicitly defer the non-monetary reporting
+follow-up before freezing the candidate. Test the frozen build and run a
+clean eight-hour soak before tagging.
 The Copycheck pilot and overnight run follow the v0.16.0 release.
 
 ### First pass — implemented, not release sign-off
@@ -262,13 +263,10 @@ The [December 19–20 development soak](benchmarks/PLANNING_RESULTS.md#hardening
 passed all five checks on `019743b`. It predates the three fixes above and
 does not count as the candidate soak.
 
-- [ ] **Blocker: a worker can keep a slot occupied after its executor exits.**
-  In separate two-task SQLite trials, `SystemExit(2)` and an exception whose
-  `__str__` raised both left task one started and task two waiting.
-  The worker forgot the assignment and cancelled its timeout but continued
-  heartbeating. Require a single failure receipt or worker retirement on
-  unexpected assignment-thread exit. Verify the next task can run, replay
-  agrees and a revoked attempt cannot publish a late failure.
+- [x] **Unexpected executor exits.** Handle `SystemExit` and exceptions
+  whose `__str__` raises using the existing executor failure policy. Preserve
+  cancellation and timeout precedence. If an unexpected error interrupts a
+  lifecycle write, retire the worker without guessing whether it committed.
 - [ ] **Follow-up: non-monetary telemetry totals.** Two accepted durations
   of `1e308` ms produce `Infinity` in workflow JSON. Large integer token
   counts lose precision or overflow during float conversion. Keep integer
@@ -276,6 +274,19 @@ does not count as the candidate soak.
   overflow fix is independent of this reporting issue.
 
 Both cases also reproduced on the branch base, `a384661`.
+
+Local HTTP trial: one single-slot Python worker ran six stand-in tasks once
+each. The two unexpected exits each produced one `executor_exception`. A
+cancelled attempt reported no late failure and a timed-out attempt reported
+only `attempt_timeout`. Both healthy tasks completed without a worker restart
+or lease expiry. Replay agreed. In separate SQLite trials a replacement
+worker recovered interrupted writes; neither a committed completion nor a
+committed failure caused a second execution.
+
+After the worker fix, 849 tests passed on CPython 3.13 with one existing
+Starlette deprecation warning. The 111 worker, integration, timeout, release
+and disconnect tests also passed on CPython 3.11 and 3.14. Ruff and the
+configured mypy checks passed.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 

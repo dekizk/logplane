@@ -159,9 +159,21 @@ execution/cleanup bounds themselves; arbitrary live objects are not transferred
 to the CLI subprocess.
 
 `capacity` is enforced by a bounded execution pool, so the worker never runs
-more assignments concurrently than it advertises. Unexpected Python
-exceptions default to permanent failure; applications may explicitly configure
-them as retryable.
+more assignments concurrently than it advertises. Return an explicit outcome
+from a Python agent. Calling `sys.exit()` inside the assignment thread, even
+with code zero, counts as an `executor_exception`, not a successful result or
+a request to stop the worker. Like other unexpected Python exceptions, this
+is permanent by default. Set `unexpected_exceptions_retryable=True` on
+`WorkerRuntime` to opt into retries.
+
+An already revoked attempt cannot report a late failure. If an attempt
+timeout triggered the exit, the worker reports `attempt_timeout` instead.
+Ctrl-C in the main thread still requests a graceful worker shutdown.
+
+If an unexpected error escapes the worker's lifecycle reporting code, the
+worker stops. The coordinator uses the log to decide whether the attempt
+needs recovery. External effects may already have happened, so keep them
+idempotent across attempts with `assignment.effect_id(operation_name)`.
 
 When a failure has a known recovery time, say so, and Logplane holds the retry
 until then instead of retrying at once:

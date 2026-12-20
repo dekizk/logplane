@@ -31,6 +31,65 @@ class DirectClient:
 
 
 class ExistingAgentIntegrationTests(unittest.TestCase):
+    def test_unexpected_exits_free_the_slot_once_and_replay_agrees(self):
+        class UnprintableError(Exception):
+            def __str__(self):
+                raise ValueError("cannot format this exception")
+
+        for title in ("exit", "broken exception", "healthy"):
+            bus.append_event("task.created", "human", {
+                "title": title, "retry_policy": {"max_retries": 0},
+            }, correlation_id="exits")
+        reported = threading.Event()
+        calls = []
+        pm = DirectClient("pm")
+
+        class Worker(DirectClient):
+            def publish(self, topic, payload, **kwargs):
+                event = super().publish(topic, payload, **kwargs)
+                if topic == "task.attempt_failed":
+                    reported.set()
+                return event
+
+        def execute(assignment):
+            calls.append(assignment.task_id)
+            if assignment.task_id == 1:
+                raise SystemExit(2)
+            if assignment.task_id == 2:
+                raise UnprintableError()
+            return Completed("done")
+
+        def events():
+            cursor = initial_cursor(pm)
+            assignment, = reconcile(cursor.state, pm, cursor=cursor)
+            for task_id in (1, 2):
+                reported.clear()
+                yield assignment
+                self.assertTrue(reported.wait(2), f"task {task_id} lost its failure receipt")
+                yield assignment  # Redelivery must not run the agent again.
+                cursor.catch_up(pm)
+                failed, assignment = reconcile(cursor.state, pm, cursor=cursor)
+                self.assertEqual(("task.failed", "task.assigned"), (failed["topic"], assignment["topic"]))
+                self.assertEqual("executor_exception", failed["payload"]["reason_code"])
+            yield assignment
+
+        runtime = WorkerRuntime(
+            Worker("alice"), name="alice", instance_id="alice-1",
+            executor=InProcessExecutor(execute), attempt_timeout_seconds=30, log=lambda _: None,
+        )
+        runtime.run(events())
+        self.assertEqual((0, 0), (runtime.exit_code, runtime.active_count))
+        self.assertEqual([1, 2, 3], calls)
+        failures = bus.fetch_after(0, ["task.attempt_failed"])
+        self.assertEqual([1, 2], [e["payload"]["task_id"] for e in failures])
+        for failure, name in zip(failures, ("SystemExit", "UnprintableError")):
+            self.assertFalse(failure["payload"]["retryable"])
+            self.assertIn(name, failure["payload"]["reason"])
+        self.assertEqual([], bus.fetch_after(0, ["agent.stopped", "task.assignment_expired"]))
+        replay = initial_cursor(pm)
+        self.assertEqual(["failed", "failed", "completed"], [t.status for t in replay.state.tasks.values()])
+        self.assertEqual([], reconcile(replay.state, pm, cursor=replay))
+
     def test_bad_result_fails_once_and_the_same_worker_runs_the_next_task(self):
         for title in ("bad result", "good result"):
             bus.append_event("task.created", "human", {

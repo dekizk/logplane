@@ -199,10 +199,10 @@ class RuntimeOutcomeTests(RuntimeTestCase):
     def test_unexpected_exception_policy_is_explicit(self):
         class Broken:
             def execute(self, assignment):
-                raise RuntimeError("boom")
+                raise error
 
-        for retryable in (False, True):
-            with self.subTest(retryable=retryable):
+        for error in (RuntimeError("boom"), SystemExit(2), KeyboardInterrupt()):
+            for retryable in (False, True):
                 bus = FakeBus([assigned_event()])
                 runtime = WorkerRuntime(
                     bus,
@@ -214,6 +214,9 @@ class RuntimeOutcomeTests(RuntimeTestCase):
                     log=lambda message: None,
                 )
                 runtime.run()
+                self.assertEqual(0, runtime.exit_code)
+                self.assertEqual("task.attempt_failed", bus.published[-1]["topic"])
+                self.assertIn(type(error).__name__, bus.published[-1]["payload"]["reason"])
                 self.assertEqual(
                     retryable,
                     bus.published[-1]["payload"]["retryable"],
@@ -222,6 +225,30 @@ class RuntimeOutcomeTests(RuntimeTestCase):
                     "executor_exception",
                     bus.published[-1]["payload"]["failure_code"],
                 )
+
+    def test_unexpected_publication_error_retires_worker_without_a_second_outcome(self):
+        class LostReceiptBus(FakeBus):
+            def publish(self, topic, payload, **kwargs):
+                event = super().publish(topic, payload, **kwargs)
+                if topic == lost_topic:
+                    raise RuntimeError("unexpected error after the write")
+                return event
+
+        for lost_topic, outcome in (
+            ("task.started", Completed("never started")),
+            ("task.completed", Completed("done")),
+            ("task.attempt_failed", PermanentFailure("bad", "stop")),
+        ):
+            with self.subTest(topic=lost_topic):
+                bus = LostReceiptBus([assigned_event()])
+                worker = WorkerRuntime(bus, name="alice", instance_id="alice-1",
+                                       executor=StaticExecutor(outcome), log=lambda _: None)
+                worker.run()
+                self.assertEqual(1, worker.exit_code)
+                stopped, = [e for e in bus.published if e["topic"] == "agent.stopped"]
+                self.assertFalse(stopped["payload"]["requested"])
+                expected = ["task.started"] if lost_topic == "task.started" else ["task.started", lost_topic]
+                self.assertEqual(expected, [e["topic"] for e in bus.published if e["topic"].startswith("task.")])
 
     def test_subscription_starts_at_registration_and_uses_runtime_topics(self):
         bus = self.run_outcome(Completed("done"))

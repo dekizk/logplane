@@ -97,6 +97,35 @@ class AttemptTimeoutTests(RuntimeTestCase):
         failure, = published(bus, "task.attempt_failed")
         self.assertEqual("attempt_timeout", failure["payload"]["failure_code"])
 
+    def test_executor_exit_during_cancellation_respects_revocation_and_timeout(self):
+        class ExitsOnCancel(CooperativeExecutor):
+            def execute(self, assignment):
+                started.set()
+                super().execute(assignment)
+                raise SystemExit(2)
+
+        for revoke in (True, False):
+            with self.subTest(revoke=revoke):
+                started = threading.Event()
+                bus = FakeBus()
+                executor = ExitsOnCancel()
+                runtime = self.runtime(bus, executor, attempt_timeout_seconds=30 if revoke else 0.05)
+
+                def events():
+                    yield assigned_event()
+                    self.assertTrue(started.wait(2))
+                    if revoke:
+                        yield {"topic": "task.cancel_requested", "payload": {"task_id": 1}}
+
+                runtime.run(events())
+                self.assertEqual(["task:1:attempt:1"], executor.cancelled)
+                failures = published(bus, "task.attempt_failed")
+                self.assertEqual([] if revoke else ["attempt_timeout"],
+                                 [e["payload"]["failure_code"] for e in failures])
+                self.assertEqual([], published(bus, "task.completed"))
+                self.assertEqual(0, runtime.exit_code)
+                self.assertEqual({}, runtime._cancellations)
+
     def test_an_attempt_inside_the_limit_is_untouched(self):
         class Quick:
             cancelled = []
