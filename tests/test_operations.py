@@ -1,4 +1,5 @@
 import json
+import sys
 import unittest
 
 from logplane import pm_agent
@@ -390,6 +391,32 @@ class WorkflowViewTests(unittest.TestCase):
         value = summarize_telemetry(events)
         self.assertEqual(1, value["model"]["completed"])
         self.assertEqual(20, value["usage"]["total_tokens"])
+
+    def test_usage_retains_low_bits_and_deduplicates_before_checking_duration(self):
+        first = terminal_model(1, "task:1:attempt:1", "first", tokens=2**53 + 1)
+        first["payload"]["duration_ms"] = sys.float_info.max
+        usage = summarize_telemetry([first, first])["usage"]
+        self.assertEqual(2**53 + 1, usage["total_tokens"])
+        self.assertEqual(sys.float_info.max, usage["duration_ms"])
+        self.assertNotIn("duration_ms_overflow", usage)
+
+        other = terminal_model(2, "task:1:attempt:1", "second", tokens=2)
+        other["payload"]["model"] = "other"
+        summary = summarize_telemetry([first, other])
+        self.assertTrue(summary["usage"]["duration_ms_overflow"])
+        self.assertEqual(2**53 + 3, summary["usage"]["total_tokens"])
+        self.assertEqual([2**53 + 1, 2], [row["total_tokens"] for row in summary["by_model"]])
+        json.dumps(summary, allow_nan=False)
+
+    def test_partial_and_fractional_usage_readings_remain_displayable(self):
+        first = terminal_model(1, "task:1:attempt:1", "first")
+        first["payload"]["usage"] = {"total_tokens": False, "input_tokens": 1.25}
+        second = terminal_model(2, "task:1:attempt:1", "second")
+        second["payload"]["usage"] = {"total_tokens": 0, "input_tokens": -1, "output_tokens": 7}
+        usage = summarize_telemetry([first, second])["usage"]
+        self.assertEqual(1.25, usage["input_tokens"])
+        self.assertEqual(7, usage["output_tokens"])
+        self.assertEqual(1.25, usage["total_tokens"])
 
     def test_worker_view_traces_lease_health_to_last_event(self):
         state = CoordinationProjection()

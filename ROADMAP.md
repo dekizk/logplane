@@ -110,10 +110,9 @@ Hermes notes also record credential-free coordination trials.
 
 ## v0.16.0 — reliability hardening (in progress)
 
-**Release on hold.** The three final-review fixes and the worker liveness
-fix are implemented. Resolve or explicitly defer the non-monetary reporting
-follow-up before freezing the candidate. Test the frozen build and run a
-clean eight-hour soak before tagging.
+**Release on hold.** The combined-review fixes are implemented. Prepare
+and freeze the candidate, run the release checks and targeted trials, then
+run a clean eight-hour soak on that exact build before tagging.
 The Copycheck pilot and overnight run follow the v0.16.0 release.
 
 ### First pass — implemented, not release sign-off
@@ -267,11 +266,10 @@ does not count as the candidate soak.
   whose `__str__` raises using the existing executor failure policy. Preserve
   cancellation and timeout precedence. If an unexpected error interrupts a
   lifecycle write, retire the worker without guessing whether it committed.
-- [ ] **Follow-up: non-monetary telemetry totals.** Two accepted durations
-  of `1e308` ms produce `Infinity` in workflow JSON. Large integer token
-  counts lose precision or overflow during float conversion. Keep integer
-  counts exact and make duration overflow explicit in strict JSON. The USD
-  overflow fix is independent of this reporting issue.
+- [x] **Non-monetary telemetry totals.** Keep integer token counts exact
+  across invocations and models. Flag sums beyond the decimal digit limit
+  or finite duration range in [operator views](docs/operations.md#agent-limits-and-workflow-budgets)
+  without changing the charge used for admission.
 
 Both cases also reproduced on the branch base, `a384661`.
 
@@ -287,6 +285,18 @@ After the worker fix, 849 tests passed on CPython 3.13 with one existing
 Starlette deprecation warning. The 111 worker, integration, timeout, release
 and disconnect tests also passed on CPython 3.11 and 3.14. Ruff and the
 configured mypy checks passed.
+
+Local HTTP telemetry trial: a stand-in reported two model calls and retried
+one report. The CLI and coordinator agreed on two receipts, a 351-digit
+token total and $0.02. Two `1e308` ms durations produced a flagged finite
+total. A single out-of-range duration received HTTP 422. The workflow at
+its token limit could not reserve another token, while an independent task
+completed. Cold replay and snapshot restart agreed with the live log.
+
+After the reporting fix, 854 tests passed on CPython 3.13 with the same
+Starlette warning. All 70 focused tests passed on CPython 3.11, 3.13 and
+3.14. Ruff and the configured mypy checks passed. These are development
+checks, not sign-off on a versioned release build.
 
 ### Before publishing v0.16.0 — overnight reliability soak
 

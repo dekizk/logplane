@@ -894,6 +894,22 @@ The bus records a compact charge in the same transaction as each terminal
 model event for the task. Token usage comes from `total_tokens` or the sum
 of both input and output counts.
 
+Workflow and per-model summaries add integer token counts without converting
+them to floats. Consumers that need exact counts above `2^53` should parse
+JSON integers with arbitrary precision. If a sum exceeds Python's configured
+decimal digit limit, the CLI displays `token count exceeds display range`
+in place of that count. JSON shows the largest integer that fits the limit
+and sets the corresponding
+`<field>_overflow` flag, for example `total_tokens_overflow` in telemetry,
+`tokens_overflow` in accounting, or `used_overflow` in a budget block.
+The coordinator still compares the exact integer charge with the budget.
+
+Each `duration_ms` must be nonnegative and fit in a finite float. The
+`telemetry.usage.duration_ms` total sums distinct terminal model invocations.
+If the sum exceeds the largest finite float, JSON reports that display limit
+and sets `duration_ms_overflow` to true instead of emitting `Infinity`. This
+duration is not the workflow's elapsed wall-clock time.
+
 For USD, the bus and usage summaries check `cost_usd`, `reported_cost_usd`,
 then `estimated_cost_usd`, skipping missing and `null` fields. The first
 non-null value wins, including zero. If it is not a finite, nonnegative

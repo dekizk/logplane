@@ -532,6 +532,96 @@ os._exit(78)
         self.policy(None, 0)
         self.assertEqual("task:2:attempt:2", self.assign().assignment_id)
 
+    def workflow(self, *flags):
+        class Observer:
+            def query_all(self, *, topics=None, correlation_id=None):
+                return bus.fetch_after(0, topics, correlation_id=correlation_id)
+
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(["workflow", "flow", *flags], stdout=out, stderr=err,
+                        client_factory=lambda *a, **kw: Observer(), clock=lambda: self.now)
+        self.assertEqual(0, code, err.getvalue())
+        return out.getvalue()
+
+    def test_telemetry_preserves_integer_token_counts_and_the_budget_boundary(self):
+        first, second = 2**53 + 1, 10**350 + 3
+        total = first + second
+        bus.append_event("workflow.policy_set", "human", {
+            "source": "operator", "reason": "token boundary",
+            "max_total_tokens": total, "reserve_tokens_per_assignment": 1,
+        }, correlation_id="flow")
+        task = self.assign()
+        self.sink.model_completed(
+            task, invocation_id="one", provider="example", model="model",
+            duration_ms=1.25, usage={"total_tokens": first},
+        )
+        self.sink.model_failed(
+            task, invocation_id="two", provider="example", model="model",
+            duration_ms=2.5, error_code="busy", retryable=True,
+            usage={"input_tokens": second - 1, "output_tokens": 1},
+        )
+        self.finish(task)
+
+        view = json.loads(self.workflow("--json"))
+        json.dumps(view, allow_nan=False)
+        usage = view["telemetry"]["usage"]
+        self.assertEqual(second - 1, usage["input_tokens"])
+        self.assertEqual(1, usage["output_tokens"])
+        self.assertEqual(3.75, usage["duration_ms"])
+        self.assertNotIn("duration_ms_overflow", usage)
+        for row in (usage, view["telemetry"]["by_model"][0]):
+            self.assertIs(type(row["total_tokens"]), int)
+            self.assertEqual(total, row["total_tokens"])
+        self.assertEqual(2, self.workflow().count(f"{total} tokens"))
+        self.assertEqual(total, view["budget"]["tokens"])
+        self.assertEqual(total, view["budget"]["blocked"]["used"])
+        self.assertIsNone(plan_next_emission(initial_cursor(self.pm).state, self.now))
+
+    def test_duration_overflow_is_explicit_and_does_not_change_admission(self):
+        for _ in range(2):
+            task = self.assign()
+            self.sink.model_completed(
+                task, invocation_id="one", provider="example", model="model",
+                duration_ms=1e308, usage={"total_tokens": 5},
+            )
+            self.finish(task)
+
+        view = json.loads(self.workflow("--json"))
+        json.dumps(view, allow_nan=False)
+        usage = view["telemetry"]["usage"]
+        self.assertEqual(sys.float_info.max, usage["duration_ms"])
+        self.assertTrue(usage["duration_ms_overflow"])
+        self.assertEqual(10, usage["total_tokens"])
+        self.assertNotIn("cost_usd_overflow", usage)
+        self.assertEqual(3, self.assign().task_id)
+
+    def test_sum_exceeding_the_json_digit_limit_is_bounded_only_in_views(self):
+        digits = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        if not 0 < digits <= 8000:
+            self.skipTest("no reachable decimal digit limit for this telemetry payload")
+        maximum = 10**digits - 1
+        bus.append_event("workflow.policy_set", "human", {
+            "source": "operator", "reason": "digit boundary",
+            "max_total_tokens": maximum, "reserve_tokens_per_assignment": 1,
+        }, correlation_id="flow")
+        task = self.assign()
+        for invocation, count in (("first", maximum), ("second", 1)):
+            self.sink.model_completed(
+                task, invocation_id=invocation, provider="example", model="model",
+                duration_ms=1, usage={"total_tokens": count},
+            )
+        self.finish(task)
+        state = initial_cursor(self.pm).state
+        self.assertEqual(maximum + 1, state.workflow_budget_usage("flow")["tokens"])
+        self.assertEqual(maximum + 1, state.workflow_budget_block("flow", self.now)["used"])
+        view = json.loads(self.workflow("--json"))
+        for row, field in ((view["budget"], "tokens"), (view["budget"]["blocked"], "used"),
+                           (view["telemetry"]["usage"], "total_tokens"),
+                           (view["telemetry"]["by_model"][0], "total_tokens")):
+            self.assertEqual(maximum, row[field])
+            self.assertTrue(row[field + "_overflow"])
+        self.assertEqual(2, self.workflow().count("token count exceeds display range"))
+
     def test_overflow_across_tasks_is_explicit_in_text_and_strict_json(self):
         # No monetary limit: the workflow must still schedule after overflow.
         for _ in range(2):
@@ -539,24 +629,13 @@ os._exit(78)
             self.report(task, "large", 1e308)
             self.finish(task)
 
-        class Observer:
-            def query_all(self, *, topics=None, correlation_id=None):
-                return bus.fetch_after(0, topics, correlation_id=correlation_id)
-
-        def workflow(*flags):
-            out, err = io.StringIO(), io.StringIO()
-            code = cli.main(["workflow", "flow", *flags], stdout=out, stderr=err,
-                            client_factory=lambda *a, **kw: Observer(), clock=lambda: self.now)
-            self.assertEqual(0, code, err.getvalue())
-            return out.getvalue()
-
-        view = json.loads(workflow("--json"))
+        view = json.loads(self.workflow("--json"))
         json.dumps(view, allow_nan=False)
         self.assertIsNone(view["budget"]["blocked"])
         for row in (view["budget"], view["telemetry"]["usage"], view["telemetry"]["by_model"][0]):
             self.assertEqual(sys.float_info.max, row["cost_usd"])
             self.assertTrue(row["cost_usd_overflow"])
-        self.assertEqual(2, workflow().count("cost exceeds display range"))
+        self.assertEqual(2, self.workflow().count("cost exceeds display range"))
         self.assertEqual(3, self.assign().task_id)
 
     def test_overflow_with_a_fractional_tail_preserves_exact_charges(self):

@@ -195,18 +195,15 @@ class TelemetryBusContractTests(unittest.TestCase):
                         producer=event["producer"],
                     )
 
-        with self.assertRaisesRegex(bus.EventValidationError, "duration_ms"):
-            bus.append_event(
-                "telemetry.model.completed",
-                "hermes",
-                {
-                    **event["payload"],
-                    "duration_ms": float("nan"),
-                    "usage": {},
-                },
-                caused_by=event["id"],
-                producer=event["producer"],
-            )
+        for duration in (float("nan"), float("inf"), -1, True, 10**350):
+            with self.subTest(duration=duration), self.assertRaisesRegex(bus.EventValidationError, "duration_ms"):
+                bus.append_event(
+                    "telemetry.model.completed",
+                    "hermes",
+                    {**event["payload"], "duration_ms": duration, "usage": {}},
+                    caused_by=event["id"],
+                    producer=event["producer"],
+                )
 
     def test_bus_sink_round_trips_idempotent_model_and_tool_lifecycles(self):
         root = bus.append_event(

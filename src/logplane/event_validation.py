@@ -7,6 +7,7 @@ validation order and error messages stable when changing these contracts.
 
 import json
 import math
+from sys import float_info
 from typing import Callable, NamedTuple, Optional, TypeGuard
 
 from logplane.limits import (
@@ -470,8 +471,7 @@ def _validate_telemetry(payload: dict, topic: str) -> None:
     if (
         not isinstance(duration_ms, (int, float))
         or isinstance(duration_ms, bool)
-        or not math.isfinite(duration_ms)
-        or duration_ms < 0
+        or not 0 <= duration_ms <= float_info.max
     ):
         raise EventValidationError("payload.duration_ms must be a non-negative number")
     if topic.endswith(".completed"):

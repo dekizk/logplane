@@ -1227,6 +1227,12 @@ def _format_cost(usage: dict) -> str:
     return f"${usage.get('cost_usd', 0):.6f}"
 
 
+def _format_tokens(usage: dict, field: str) -> str:
+    if usage.get(field + "_overflow"):
+        return "token count exceeds display range"
+    return f"{usage.get(field, 0)} tokens"
+
+
 def _format_workflow(value: dict) -> str:
     lines = [
         f"Workflow {value['correlation_id']} · {value['status']} · {value['task_count']} tasks"
@@ -1255,7 +1261,7 @@ def _format_workflow(value: dict) -> str:
         )
     budget = value.get("budget", {})
     lines.append(
-        f"  Accounting: {budget.get('tokens', 0)} tokens · "
+        f"  Accounting: {_format_tokens(budget, 'tokens')} · "
         f"{_format_cost(budget)} · "
         f"{budget.get('attempts', 0)} attempts · "
         f"{budget.get('active_reservations', 0)} active reservations"
@@ -1288,7 +1294,7 @@ def _format_usage(telemetry: dict) -> str:
     usage = telemetry["usage"]
     model = telemetry["model"]
     token_text = (
-        f"{usage['total_tokens']} tokens"
+        _format_tokens(usage, "total_tokens")
         if telemetry["usage_samples"]
         else "tokens not reported"
     )
