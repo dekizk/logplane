@@ -6,7 +6,6 @@ validation order and error messages stable when changing these contracts.
 """
 
 import json
-import math
 from sys import float_info
 from typing import Callable, NamedTuple, Optional, TypeGuard
 
@@ -60,22 +59,18 @@ def _is_nonnegative_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _is_nonnegative_number(value: object) -> TypeGuard[int | float]:
+    # Comparing directly avoids math.isfinite's implicit float conversion,
+    # which raises OverflowError for a sufficiently large JSON integer.
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and 0 <= value <= float_info.max
+    )
+
+
 def _is_positive_number(value: object) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value > 0
-    )
-
-
-def _is_nonnegative_number(value: object) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value >= 0
-    )
+    return _is_nonnegative_number(value) and value > 0
 
 
 def _require_string(payload: dict, field: str) -> None:
@@ -467,12 +462,7 @@ def _validate_telemetry(payload: dict, topic: str) -> None:
 
     if topic.endswith(".started"):
         return
-    duration_ms = payload.get("duration_ms")
-    if (
-        not isinstance(duration_ms, (int, float))
-        or isinstance(duration_ms, bool)
-        or not 0 <= duration_ms <= float_info.max
-    ):
+    if not _is_nonnegative_number(payload.get("duration_ms")):
         raise EventValidationError("payload.duration_ms must be a non-negative number")
     if topic.endswith(".completed"):
         if is_model:

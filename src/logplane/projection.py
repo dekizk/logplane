@@ -462,9 +462,17 @@ class PMState:
         records = self.workflow_accounting(correlation_id, index)
 
         def blocked(resource: str, used: float | Fraction, reservation: float, maximum: float) -> dict[str, object]:
-            usage = usd_display_fields(used, field="used") if resource == "cost_usd" else {"used": used}
-            return {"resource": resource, **usage, "reservation": reservation,
-                    "maximum": maximum, "policy_event_id": control.policy_event_id}
+            result: dict[str, object] = {
+                "resource": resource,
+                "reservation": reservation,
+                "maximum": maximum,
+                "policy_event_id": control.policy_event_id,
+            }
+            if resource == "cost_usd":
+                result.update(usd_display_fields(used, field="used"))
+            else:
+                result["used"] = used
+            return result
 
         if control.max_attempts is not None and len(records) >= control.max_attempts:
             return blocked("attempts", len(records), 1, control.max_attempts)
