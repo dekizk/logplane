@@ -919,13 +919,17 @@ class WorkerRuntime:
             self._revoke(assignment_id)
 
     def _heartbeat_loop(self) -> None:
-        while not self._heartbeat_stop.wait(self.heartbeat_seconds):
+        delay = self.heartbeat_seconds
+        retry_used = False
+        while not self._heartbeat_stop.wait(delay):
+            delay = self.heartbeat_seconds
             try:
                 self.bus.publish(
                     "agent.heartbeat",
                     {"name": self.name, "instance_id": self.instance_id},
                 )
                 self._write_confirmed()
+                retry_used = False
             except httpx.HTTPError as exc:
                 refused = _refusal_status(exc)
                 if refused is not None:
@@ -941,8 +945,14 @@ class WorkerRuntime:
                     self.stop()
                     return
                 self._write_failed()
+                # At the defaults a 5s wait + 10s timeout + another 5s wait
+                # consumes the whole lease. Try early once per failure streak.
+                if not retry_used:
+                    delay = min(1.0, self.heartbeat_seconds)
+                    retry_used = True
                 self.log(
-                    f"[{self.name}] heartbeat failed ({exc.__class__.__name__})"
+                    f"[{self.name}] heartbeat failed ({exc.__class__.__name__}); "
+                    f"retrying in {delay:g}s"
                 )
 
     def _execute_assignment(self, assignment: AssignmentContext) -> None:

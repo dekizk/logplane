@@ -16,7 +16,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
-from logplane.client import BusClient
+import httpx
+
+from logplane.client import BusClient, BusProtocolError
 from logplane import pm_lock
 from logplane.legacy import check_legacy_environment
 from logplane.scheduling import COST_ARITHMETIC
@@ -1068,13 +1070,64 @@ def initial_cursor(bus: BusClient, snapshot_path: Optional[Path] = None) -> Orde
     return OrderedProjectionCursor(result.state, result.last_event_id)
 
 
+def _follow(bus: BusClient, cursor: OrderedProjectionCursor, policy_defaults: dict) -> None:
+    """Reconcile after replay, on events and on keepalives without blocking on backoff."""
+    retry_at = None
+    delay = 1.0
+
+    def recovered() -> None:
+        if cursor.reconnected(time.time(), WORKER_LEASE_SECONDS):
+            print(
+                "[pm] reconnected to the bus; giving workers "
+                f"{WORKER_LEASE_SECONDS:g}s to be heard from before expiring leases",
+                flush=True,
+            )
+
+    def tick() -> None:
+        nonlocal retry_at, delay
+        if retry_at is not None and time.monotonic() < retry_at:
+            return
+        try:
+            if retry_at is not None:
+                # A timed-out write may already be durable. Never resend a
+                # cached plan or expire a worker on our pre-outage view.
+                cursor.catch_up(bus)
+                recovered()
+            reconcile(cursor.state, bus, cursor=cursor, clock=time.time, **policy_defaults)
+        except httpx.HTTPError as exc:
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            if not (isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
+                    or status in (408, 429) or (status is not None and 500 <= status < 600)):
+                # subscribe() catches HTTP errors from its keepalive callback.
+                # A rejected PM write is not a reason to reconnect the SSE stream.
+                raise BusProtocolError(f"reconciliation failed: {type(exc).__name__} {status or ''}") from exc
+            retry_at = time.monotonic() + delay
+            print(f"[pm] reconciliation deferred ({type(exc).__name__}); "
+                  f"catching up on the next event or keepalive after {delay:g}s", flush=True)
+            delay = min(delay * 2, 8.0)
+        else:
+            retry_at = None
+            delay = 1.0
+
+    tick()
+    for event in bus.subscribe(
+        from_id=cursor.last_event_id,
+        topics=list(PM_TOPICS),
+        on_reconnect=recovered,
+        on_idle=tick,
+        stream_timeout=STREAM_READ_TIMEOUT_SECONDS,
+    ):
+        # Keep consuming the ordered stream during a failed side request.
+        cursor.consume([event])
+        tick()
+
+
 def main(snapshot_path: Optional[Path] = None):
     check_legacy_environment()
     with single_pm_lock():
         bus = BusClient(BUS_URL, actor="pm")
         try:
             cursor = initial_cursor(bus, snapshot_path)
-            state = cursor.state
             print(f"[pm] replayed log up to #{cursor.last_event_id}, then reconciling...", flush=True)
             # Heartbeats sent while no coordinator was running are not in the log's
             # recent past; do not read that silence as dead workers.
@@ -1091,42 +1144,7 @@ def main(snapshot_path: Optional[Path] = None):
                 workflow_reserve_cost_usd_per_assignment=DEFAULT_WORKFLOW_RESERVE_COST_USD_PER_ASSIGNMENT,
             ).as_kwargs()
 
-            # This closes the prototype's crash window: state replay is followed by
-            # deterministic effect reconciliation before waiting for another event.
-            reconcile(
-                state,
-                bus,
-                cursor=cursor,
-                **policy_defaults,
-            )
-
-            def stream_reconnected() -> None:
-                if cursor.reconnected(time.time(), WORKER_LEASE_SECONDS):
-                    print(
-                        "[pm] reconnected to the bus; giving workers "
-                        f"{WORKER_LEASE_SECONDS:g}s to be heard from before expiring leases",
-                        flush=True,
-                    )
-
-            for event in bus.subscribe(
-                from_id=cursor.last_event_id,
-                topics=list(PM_TOPICS),
-                on_reconnect=stream_reconnected,
-                on_idle=lambda: reconcile(
-                    state,
-                    bus,
-                    cursor=cursor,
-                    **policy_defaults,
-                ),
-                stream_timeout=STREAM_READ_TIMEOUT_SECONDS,
-            ):
-                cursor.consume([event])
-                reconcile(
-                    state,
-                    bus,
-                    cursor=cursor,
-                    **policy_defaults,
-                )
+            _follow(bus, cursor, policy_defaults)
         finally:
             close = getattr(bus, "close", None)
             if callable(close):

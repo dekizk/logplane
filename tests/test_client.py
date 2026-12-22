@@ -126,6 +126,19 @@ class OffsetTests(unittest.TestCase):
 
         self.assertEqual([1.0, 2.0, 1.0, 2.0], waits)
 
+    def test_stream_read_timeout_does_not_change_connect_or_write_timeouts(self):
+        timeouts = []
+
+        def stream(request):
+            timeouts.append(request.extensions["timeout"])
+            return httpx.Response(200, text=": keepalive\n\n")
+
+        with httpx.Client(transport=httpx.MockTransport(stream)) as http:
+            bus = BusClient("http://test", actor="pm", client=http)
+            for read in (None, 30.0, 2.0):
+                self.assertEqual([], list(bus._stream_once(None, 0, stream_timeout=read)))
+                self.assertEqual({"connect": 10, "read": read, "write": 10, "pool": 10}, timeouts[-1])
+
     def test_stream_keepalive_invokes_idle_reconciliation_callback(self):
         class FakeResponse:
             def __enter__(self):

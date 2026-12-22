@@ -15,6 +15,11 @@ a separate directory with the matching old version.
 
 ### Coordination and worker recovery
 
+- A stream can still wait 30 seconds between reads, but a connection attempt
+  now times out after 10 seconds. A transient reconciliation failure no
+  longer drops a healthy stream or stops the coordinator on the next event.
+  The coordinator catches up before replanning. A worker tries one earlier
+  heartbeat after a transient failure without extending its lease.
 - When a pause wins a race with a decision request, failure or dependency
   failure, the coordinator can issue the still-needed event after resume.
 - A worker rechecks ownership before starting an executor. If a revoked

@@ -147,6 +147,29 @@ class DisconnectTests(RuntimeTestCase):
         self.assertFalse(any(e["topic"] in ("task.completed", "task.attempt_failed")
                              for e in bus.published))
 
+    def test_one_early_heartbeat_retry_per_outage_then_normal_cadence(self):
+        # The first failed connect costs 10s. Waiting another 5s would
+        # put the next heartbeat right on the default 20s lease boundary.
+        delays = []
+        failures = iter((True, False, True, True, True, False))
+
+        class Bus(FakeBus):
+            def publish(self, topic, payload, **kwargs):
+                if next(failures):
+                    raise httpx.ConnectTimeout("test")
+                return super().publish(topic, payload, **kwargs)
+
+        worker = self.runtime(Bus(), heartbeat_seconds=5, log=lambda _: None)
+
+        def wait(delay):
+            delays.append(delay)
+            return len(delays) == 7
+
+        with patch.object(worker._heartbeat_stop, "wait", side_effect=wait):
+            worker._heartbeat_loop()
+        self.assertEqual([5, 1, 5, 1, 5, 5, 5], delays)
+        self.assertLess(delays[0] + 10 + delays[1], 20)
+
     def test_heartbeat_failures_alone_stop_an_idle_worker(self):
         class Bus(FakeBus):
             def publish(self, topic, payload, **kwargs):

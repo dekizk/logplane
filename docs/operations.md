@@ -363,15 +363,28 @@ If the announcements cannot be delivered, or the worker is killed outright
 (`SIGKILL`, a crash, a power cut), nothing is announced and the lease rules
 above apply as before.
 
-Workers and the coordinator notice a dead connection to the bus by its
-silence. The bus sends something on every event stream at least every 15
-seconds, so a stream that has been silent for 30 is reconnected and resumed
-from the last event read. A socket left open across a laptop's sleep is the
-usual cause.
+The bus sends something on every event stream at least every 15 seconds.
+Workers and the coordinator reconnect after 30 seconds of silence and resume
+from the last event read. Opening a connection, writing and acquiring a pool
+slot each retain a 10-second timeout, independent of the stream read timeout.
+
+Once initial replay succeeds, a transient HTTP failure during reconciliation
+does not discard the coordinator's event stream. It continues consuming
+events, then checks for missed writes on the next event or keepalive after
+a delay of 1, 2, 4 and at most 8 seconds. It reads through the current
+log head before planning again: a timed-out write might already be recorded.
+HTTP 408, 429 and 5xx responses are retryable here. Other HTTP refusals
+stop reconciliation for investigation.
+
+After a transient heartbeat failure the worker tries once after at most one
+second, then returns to the usual cadence until a success resets the retry.
+At the defaults, one 10-second connection timeout puts the next attempt
+around 16 seconds after the previous heartbeat, inside the 20-second lease.
+This does not extend the lease or guarantee that the next write will arrive.
 
 The coordinator also avoids expiring leases it cannot judge. Old heartbeats
 mean it was not watching, not that workers died, in three cases: when it
-starts, when its event stream reconnects after any break, and when it has not
+starts, when its stream reconnects or a reconciliation outage ends, and when it has not
 looked at the log for longer than a lease (a suspended laptop). It then waits
 one lease period for workers to be heard from before expiring any lease for
 silence alone; a worker whose process was replaced is still expired at once.
