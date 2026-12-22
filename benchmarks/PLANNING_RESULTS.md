@@ -195,3 +195,33 @@ version cannot establish why.
 This is a **development baseline**, not release sign-off. It predates the
 approval-rule, cancellation-handoff and aggregate-cost fixes. Exercise those
 cases separately and repeat the clean soak on the frozen candidate.
+
+## Candidate soak, 2026-12-21 to 2026-12-22 — failed
+
+The `22baeb5` wheel and driver used the same overnight parameters as above,
+on macOS 26.2 arm64 with CPython 3.13.7. After ten hours the driver timed
+out. The JSON export was empty, but all 5,288 events were readable from
+SQLite. Replay found 165 completed tasks, 857 open and no active workers.
+
+The coordinator logged seven connection timeouts in two clusters. The
+longest gap between heartbeats from one worker was 170.27 seconds. The
+progress monitor kept receiving HTTP 200s on a reused connection. This
+does not establish why new connections timed out.
+
+Four leases expired during work. The old stand-in slept for 112 seconds
+without a cancellation hook. Each affected worker began shutting down
+about ten seconds after revocation, as required by the runtime's grace
+period. Four replacement assignments expired when those workers stopped.
+No workers remained after 22:04 AEST; the monitor waited until 06:39.
+
+### Follow-up checks, 2026-12-22
+
+The same wheel with a revised driver passed a short recovery trial: six
+injected heartbeat timeouts caused one lease loss. The same worker cancelled
+the old attempt, finished the replacement and ran another task after the
+grace period. No stale outcome was recorded. Separately, stopping both
+workers in an eight-task trial caused an expected failure in 2.49 seconds;
+the driver exported all 19 events. A full-size rehearsal with 0.05-second
+tasks passed all five checks in 28.23 seconds of execution.
+
+These tests do not replace the required clean overnight run.

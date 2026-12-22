@@ -7,14 +7,82 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "fanout_trial.py"
 spec = importlib.util.spec_from_file_location("fanout_trial", SCRIPT)
 fanout_trial = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fanout_trial)
+
+
+class FanoutWorkerTests(unittest.TestCase):
+    def test_cancel_wakes_only_the_revoked_assignment(self):
+        executor = fanout_trial.FanoutExecutor(30)
+
+        def attempt(name):
+            return SimpleNamespace(assignment_id=name, context={"kind": "root"})
+
+        with self.subTest("cancel before entry"):
+            executor.cancel("early")
+            self.assertEqual("cancelled", executor.execute(attempt("early")).code)
+
+        results = {}
+
+        def run(name):
+            results[name] = executor.execute(attempt(name))
+
+        first = threading.Thread(target=run, args=("first",))
+        other = threading.Thread(target=run, args=("other",))
+        first.start()
+        other.start()
+        try:
+            executor.cancel("first")
+            first.join(2)
+            self.assertFalse(first.is_alive())
+            self.assertEqual("cancelled", results["first"].code)
+            self.assertTrue(other.is_alive())
+        finally:
+            executor.cancel("other")
+            other.join(2)
+        self.assertFalse(other.is_alive())
+
+    def test_lost_pool_is_reported_before_polling_again(self):
+        harness = Mock()
+        harness.processes = {name: Mock() for name in ("bus", "pm", "fanout-0", "fanout-1")}
+        for name, process in harness.processes.items():
+            process.poll.return_value = 1 if name.startswith("fanout") else None
+        with self.assertRaisesRegex(RuntimeError, "all .*workers exited"):
+            fanout_trial.check_processes(harness)
+        harness.processes["fanout-1"].poll.return_value = None
+        fanout_trial.check_processes(harness)
+        for name in ("bus", "pm"):
+            harness.processes[name].poll.return_value = 2
+            with self.assertRaisesRegex(RuntimeError, f"{name} exited with status 2"):
+                fanout_trial.check_processes(harness)
+            harness.processes[name].poll.return_value = None
+
+    def test_timeout_exports_persisted_events_after_shutdown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "timeout"
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--tasks", "2", "--workers", "1",
+                 "--work-seconds", "60", "--timeout", "2", "--output", str(root)],
+                cwd=directory, capture_output=True, text=True, timeout=40,
+            )
+            self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+            summary = json.loads((root / "summary.json").read_text())
+            events = json.loads((root / "events.json").read_text())
+            self.assertFalse(summary["passed"])
+            self.assertIn("did not finish", summary["error"])
+            self.assertNotIn("export_error", summary)
+            self.assertEqual(len(events), summary["events_exported"])
+            self.assertTrue(any(e["topic"] == "task.created" for e in events))
+            self.assertEqual(events, fanout_trial.trial_events(root / "logplane.local.json"))
 
 
 class FanoutTrialTests(unittest.TestCase):
@@ -55,6 +123,11 @@ class FanoutTrialTests(unittest.TestCase):
         self.assertEqual(self.LEAVES + 3 + 2, self.summary["tasks"])
         self.assertEqual(self.summary["tasks"], len(self.task_ids))
         self.assertTrue(all(self.verify().values()))
+        self.assertEqual(len(self.events), self.summary["events_exported"])
+        self.assertEqual({}, self.summary["exited_before_cleanup"])
+        for i in range(2):
+            log = (self.evidence / "logs" / f"fanout-{i}.log").read_text()
+            self.assertIn("registered instance", log)
         timings = self.summary["timings"]
         self.assertGreater(timings["run_seconds"], 0)
         self.assertGreaterEqual(timings["refill_gap_seconds"]["max"],

@@ -156,6 +156,20 @@ Compare them with `benchmarks/PLANNING_RESULTS.md`, and run the trial on the
 machine you care about: a slow disk or a virtual machine changes the result
 far more than the scheduler does.
 
+The clean trial stops early if its bus or coordinator exits, all workers exit,
+or a task event makes a clean pass impossible (including a lease expiry).
+The stand-in interrupts only the revoked assignment's wait. Recovery is
+useful to test separately, but a successful retry cannot turn an expired
+attempt into an exactly-once pass.
+
+For a failed run, check `summary.json` for the cause and process exit codes,
+then compare the UTC timestamps in `logs/fanout-*.log` with `logs/pm.log` and
+the heartbeat events. `events.json` comes from a read-only SQLite query, so
+export does not need a new HTTP connection. On failure the export can include
+shutdown events. If export itself fails, keep `.logplane/events.db` and any
+sidecars alongside the logs and check `export_error`. Use a fresh output
+directory for the next attempt.
+
 ## Recording a run
 
 Add a dated entry to the notes beside what you exercised
