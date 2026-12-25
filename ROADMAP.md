@@ -110,9 +110,13 @@ Hermes notes also record credential-free coordination trials.
 
 ## v0.16.0 — reliability hardening (release candidate)
 
-**Not yet published.** The [candidate](RELEASE_NOTES.md#v0160) needs
-release checks, CI, targeted trials and a clean eight-hour soak on the
-same commit before tagging. Repeat the checks if the release code changes.
+**Not yet published.** The [candidate](RELEASE_NOTES.md#v0160) at
+[`31ccc01`](https://github.com/dekizk/logplane/commit/31ccc0157e73ab5df5b71684047ec8d0fb0b235e)
+passed local release checks, targeted recovery trials, all seven
+[GitHub CI jobs](https://github.com/dekizk/logplane/actions/runs/51344576665)
+and the [December 23 soak](benchmarks/PLANNING_RESULTS.md#v0160-candidate-soak-2026-12-23).
+Review the pull request and its checks before merging. Repeat the candidate
+checks if the release code changes.
 The Copycheck pilot and overnight run follow the v0.16.0 release.
 
 ### First pass — implemented, not release sign-off
@@ -301,20 +305,28 @@ checks, not sign-off on a versioned release build.
 ### Before publishing v0.16.0 — overnight reliability soak
 
 - [x] Update version metadata and release notes and freeze the candidate commit.
-- [ ] Run the [release checks](COMPATIBILITY.md#running-the-release-checks)
-  against the frozen candidate.
-- [ ] Verify GitHub CI against that commit. Do not push a version tag yet.
-- [ ] Run targeted interruption, approval, budget, replay and backup/restore
-  trials separately. Intentional worker losses would invalidate the clean
-  soak's no-expiry check.
-- [ ] Run the [eight-hour stand-in soak](docs/testing.md#one-off-trials) on
-  that candidate: 1,022 tasks, four single-slot workers, no model calls.
-  Require all five checks to pass, including one execution per task, correct
-  dependencies and totals, and no expired, failed or blocked tasks.
-- [ ] Record the commit, command, environment, summary and timings alongside
-  the [v0.15.1 baseline](benchmarks/PLANNING_RESULTS.md#overnight-soak-on-real-hardware-2026-12-02).
-  Review the evidence before merging and tagging. A version tag triggers the
-  [publication workflow](.github/workflows/publish.yml).
+- [x] Run the [release checks](COMPATIBILITY.md#running-the-release-checks)
+  against `31ccc01`: 865 tests passed, none skipped, one existing Starlette
+  warning. Ruff, mypy and isolated wheel checks passed on macOS. Wheel
+  installations covered CPython 3.11 with direct dependency minimums and
+  CPython 3.13 and 3.14.
+- [x] Verify [GitHub CI on `31ccc01`](https://github.com/dekizk/logplane/actions/runs/51344576665).
+  Ruff and mypy passed. Each of the six environments passed all 865 tests,
+  built the source distribution and wheel, and verified a fresh install
+  with a live CLI workflow. Ubuntu covered Python 3.10 (minimum and latest
+  dependencies), 3.13 and 3.14. macOS covered 3.13 and 3.14. The macOS 3.13
+  job passed on the third attempt after two runner allocation failures.
+- [x] Run separate interruption, approval, budget, replay and backup/restore
+  trials. A missed heartbeat recovered within the lease. Deliberate lease
+  loss cancelled the old attempt, and the same worker completed its retry.
+  Cold and snapshot replay agreed after restoring the 1,022-task rehearsal.
+- [x] Run the [eight-hour stand-in soak](docs/testing.md#one-off-trials).
+  After the December 22 failure, the December 23 rerun on the same build
+  passed all five checks: 1,022 tasks completed once each, correct dependencies
+  and totals, no expiry, failure or block. No paid model calls.
+- [x] Record the [command, environment and results against the v0.15.1 baseline](benchmarks/PLANNING_RESULTS.md#v0160-candidate-soak-2026-12-23).
+- [ ] Review the pull request checks and approve the release before merging
+  and tagging. A version tag triggers the [publication workflow](.github/workflows/publish.yml).
 
 ### After v0.16.0 — Copycheck pilot and overnight run
 

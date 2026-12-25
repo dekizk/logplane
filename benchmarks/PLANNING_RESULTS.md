@@ -225,3 +225,47 @@ the driver exported all 19 events. A full-size rehearsal with 0.05-second
 tasks passed all five checks in 28.23 seconds of execution.
 
 These tests do not replace the required clean overnight run.
+
+## v0.16.0 candidate soak, 2026-12-23
+
+**Passed all five checks** on [`31ccc01`](https://github.com/dekizk/logplane/commit/31ccc0157e73ab5df5b71684047ec8d0fb0b235e).
+All 1,022 tasks were assigned, started and completed exactly once. No lease
+expired and no attempt failed or blocked. The dependency references matched
+the planned graph. The final task counted 1,000 leaves and summed them to
+500,500. The four single-slot workers were stand-ins; no model calls were made.
+
+The first run of this same candidate on December 22 **failed** after 81
+completions. Repeated connection timeouts preceded lease expiries on tasks
+83 and 84. The driver stopped early and preserved 3,138 events. After a
+Mac restart, a 75-minute diagnostic completed 6,300 connection probes without
+error. The rerun used the same wheel, driver and lease settings. The clean
+result does not establish the cause of the earlier timeouts.
+
+### Reproduction
+
+macOS 26.2 arm64, CPython 3.13.7, installed Logplane 0.16.0 wheel,
+Uvicorn 0.58.0 (asyncio and h11), HTTPX 0.29.0. Use the driver from
+the same commit in a directory without a source checkout so it imports
+the installed wheel. Choose a new output directory.
+
+```sh
+caffeinate -i python -B -u scripts/fanout_trial.py --tasks 1000 --join-size 50 \
+  --workers 4 --capacity 1 --work-seconds 112 --timeout 36000 --output DIR
+```
+
+| Measure | [v0.15.1 baseline](#overnight-soak-on-real-hardware-2026-12-02) | v0.16.0 candidate |
+|---|---:|---:|
+| Submission | 3.51 s | 2.47 s |
+| First assignment to final completion | 28,803.90 s | 28,798.37 s |
+| Completion to next assignment, median / p95 / max | 14 / 35 / 106 ms | 10 / 21 / 28 ms |
+| Assignment to start, median / max | 22 / 176 ms | 15 / 125 ms |
+| Planning pass with 1,017 tasks open, all slots busy / after next completion | 0.888 / 4.046 ms | 0.833 / 3.638 ms |
+| Exported events / heartbeats | 27,021 / 22,924 | 27,053 / 22,956 |
+| Longest heartbeat gap | 5.15 s | 5.06 s |
+| HTTP responses (all 200) / stream connections | 59,457 / 5 | 59,469 / 5 |
+
+Re-running the verifier on the exported events reproduced all five checks.
+The export matched the first 27,053 SQLite rows exactly; only four orderly
+worker stops followed. SQLite's integrity check passed. The logs showed no
+connection timeout, failed heartbeat or stream reconnect. The timings
+describe these two runs, not a controlled performance comparison.
