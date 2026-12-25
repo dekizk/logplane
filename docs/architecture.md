@@ -213,7 +213,10 @@ terminal events, assignment expiry, terminal failure, and replacement
 registration. It rejects already-expired and already-consumed assignment
 deliveries, cancels adapters only during their execution phase, serializes
 adapter cancellation with cleanup, and suppresses lifecycle output once that
-instance no longer owns an attempt.
+instance no longer owns an attempt. Revoking ownership does not release a
+thread-pool slot. A separate grace timer supervises both execution and the
+cancel hook; if either stays stuck the worker retires. Only a still-owned
+attempt timeout can produce a timeout failure.
 
 External tool calls, payments, deployments, and file mutations need their own
 retry-stable effect key; see the

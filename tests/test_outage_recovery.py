@@ -10,8 +10,8 @@ from unittest.mock import patch
 
 import httpx
 
-from logplane import bus
-from logplane.client import BusClient
+from logplane import bus, pm_agent
+from logplane.client import BusClient, BusProtocolError
 from logplane.event_validation import EventValidationError, validate_event
 from logplane.operations import explain_task, task_view
 from logplane.pm_agent import (
@@ -420,6 +420,115 @@ class LeaseGraceTests(unittest.TestCase):
         self.assertEqual(281.0, cursor.lease_grace_until)
         self.assertIsNone(cursor.observe(200.0, 60))  # a clock stepping back is not a gap
 
+
+
+class ReconciliationTransportTests(unittest.TestCase):
+    def test_expiry_read_timeout_keeps_the_stream_and_consumes_the_next_heartbeat(self):
+        for mode in ("idle", "event"):
+            with self.subTest(mode=mode):
+                cursor = OrderedProjectionCursor(PMState())
+                cursor.consume([registered(), created(), assigned(3, 1)])
+                now = [110.]
+                calls = []
+                log = LogBus(5, 130.)
+                log.heartbeat(120.04)
+                real_query = log.query_all
+
+                def stream(*args, **kwargs):
+                    calls.append("stream")
+                    now[0] = 120.03
+                    if mode == "idle":
+                        kwargs["on_idle"]()
+                    else:
+                        yield registered(4, "bob", "bob-1", ts=120.03)
+                    now[0] = 120.04
+                    yield log.unread[0]
+                    now[0] = 122.
+                    kwargs["on_idle"]()
+
+                def read(**opts):
+                    calls.append(opts["after_id"])
+                    if len(calls) == 2:
+                        raise httpx.ConnectTimeout("catch-up")
+                    return real_query(**opts)
+
+                with patch.object(log, "subscribe", stream, create=True), \
+                        patch.object(log, "query_all", read), \
+                        patch("logplane.pm_agent.time.monotonic", side_effect=lambda: now[0]), \
+                        patch("logplane.pm_agent.time.time", side_effect=lambda: now[0]):
+                    pm_agent._follow(log, cursor, {})
+                self.assertEqual(["stream", 3 if mode == "idle" else 4, 5], calls)
+                self.assertEqual(120.04, cursor.state.workers["alice"].last_seen)
+                self.assertEqual([], log.events)
+
+    def test_a_lost_write_response_is_read_back_before_any_new_plan(self):
+        cursor = OrderedProjectionCursor(PMState())
+        cursor.consume([registered(), created()])
+        log = LogBus(3, 101.)
+        now = [101.]
+        publish = log.publish
+
+        def lost(*args, **kwargs):
+            publish(*args, **kwargs)
+            raise httpx.ReadTimeout("lost response after commit")
+
+        def stream(**kwargs):
+            now[0] += 2
+            kwargs["on_idle"]()
+            return iter(())
+
+        with patch.object(log, "subscribe", stream, create=True), \
+                patch.object(log, "publish", side_effect=lost) as writes, \
+                patch("logplane.pm_agent.time.monotonic", side_effect=lambda: now[0]), \
+                patch("logplane.pm_agent.time.time", side_effect=lambda: now[0]):
+            pm_agent._follow(log, cursor, {})
+        self.assertEqual(1, writes.call_count)
+        self.assertEqual(3, cursor.last_event_id)
+        self.assertEqual("assigned", cursor.state.tasks[1].status)
+
+    def test_transient_refusals_back_off_without_pausing_stream_consumption(self):
+        log = LogBus(3, 100.)
+        cursor = OrderedProjectionCursor(PMState())
+        cursor.consume([registered(), created()])
+        now = [100.]
+        queries = []
+        healthy = log.query_all
+
+        def read(**opts):
+            queries.append((now[0], opts["after_id"]))
+            if now[0] < 115:
+                raise httpx.ConnectError("outage")
+            return healthy(**opts)
+
+        def stream(**kwargs):
+            for i in range(1, 16):
+                now[0] = 100. + i
+                log.heartbeat(now[0])
+                yield log.unread[-1]
+
+        response = httpx.Response(503, request=httpx.Request("POST", "http://test/events"))
+        write = log.publish
+
+        def publish(*args, **kwargs):
+            if now[0] == 100.:
+                response.raise_for_status()
+            return write(*args, **kwargs)
+
+        with patch.object(log, "subscribe", stream, create=True), \
+                patch.object(log, "query_all", read), patch.object(log, "publish", publish), \
+                patch("logplane.pm_agent.time.monotonic", side_effect=lambda: now[0]), \
+                patch("logplane.pm_agent.time.time", side_effect=lambda: now[0]):
+            pm_agent._follow(log, cursor, {})
+        self.assertEqual([(101, 3), (103, 5), (107, 9), (115, 17), (115, 17)], queries)
+        self.assertEqual(115, cursor.state.workers["alice"].last_seen)
+        self.assertEqual(["task.assigned"], [e["topic"] for e in log.events])
+
+    def test_a_permanent_write_refusal_is_not_a_stream_disconnect(self):
+        log = LogBus(1, 100.)
+        response = httpx.Response(422, request=httpx.Request("POST", "http://test/events"))
+        with patch.object(pm_agent, "reconcile", side_effect=lambda *a, **kw: response.raise_for_status()), \
+                self.assertRaisesRegex(BusProtocolError, "422"):
+            pm_agent._follow(log, OrderedProjectionCursor(PMState()), {})
 
 
 class SubscribeReconnectTests(unittest.TestCase):

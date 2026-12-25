@@ -99,6 +99,22 @@ class EventValidationTests(unittest.TestCase):
                      producer=producer)
         self.assertEqual("payload.duration_ms must be a non-negative number", str(raised.exception))
 
+    def test_float_range_checks_exclude_booleans_but_do_not_limit_integer_counts(self):
+        for value in (True, False, -1, float("nan"), float("inf"), -10**400,
+                      int(sys.float_info.max) + 1, 10**400):
+            with self.subTest(value=value):
+                self.assertFalse(event_validation._is_positive_number(value))
+                self.assertFalse(event_validation._is_nonnegative_number(value))
+        self.assertFalse(event_validation._is_positive_number(0))
+        self.assertTrue(event_validation._is_nonnegative_number(0))
+        for value in (0.5, sys.float_info.max, int(sys.float_info.max)):
+            self.assertTrue(event_validation._is_positive_number(value))
+            self.assertTrue(event_validation._is_nonnegative_number(value))
+        self.assertIsNone(validate("workflow.policy_set", "human", {
+            "source": "operator", "reason": "token limit", "max_total_tokens": 10**400,
+            "reserve_tokens_per_assignment": 1,
+        }, correlation_id="test"))
+
     def test_import_does_not_start_or_configure_the_bus(self):
         source = Path(__file__).resolve().parents[1] / "src"
         with tempfile.TemporaryDirectory() as directory:

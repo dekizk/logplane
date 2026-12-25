@@ -21,8 +21,22 @@ Every stored event uses the same envelope:
 
 New built-in events use top-level `schema_version: 2` by default. Unknown
 topics remain permitted so applications can extend the bus without changing
-its core, but they are not automatically coordination topics and receive no
-built-in payload validation.
+its core. They are not automatically coordination topics and have no
+topic-specific payload schema.
+
+All new events, including custom topics, share the
+[file checksum and artifact rules](../RECOVERY.md#file-checksums-and-stored-artifacts).
+Ambiguous or malformed artifact data is rejected with HTTP 422 before the
+event is committed. An identical retry of an old event still returns its
+receipt. The PM can copy existing task context and human decisions into an
+assignment without reinterpreting those historical inputs.
+
+The first committed artifact reference sets the byte size for that digest
+throughout the database. A different size in a later event returns HTTP 422
+with `X-Logplane-Error: artifact_size_conflict`. The event, any new reference
+claims and any associated usage receipt are rolled back together. A corrected
+request may reuse the rejected request's key. A key already committed with
+different data still returns HTTP 409.
 
 Validation and recovery deliberately operate at three different layers:
 
@@ -104,6 +118,18 @@ earlier releases still replays:
   (since v0.10). Workflow policy patches may add token, cost, attempt, and
   wall-clock limits. Historical assignments without these fields remain
   replayable and uncharged unless their history supplies accounting evidence.
+- For a finite cost budget, new PM assignments include the top-level payload
+  field `cost_arithmetic: "decimal_v1"`. The PM and worker use exact decimal
+  sums for those deliveries. An older unmarked reservation is checked with
+  both historical floating-point sums, independent of the replay interpreter.
+  If only one permits it, a matching completion can preserve the finished
+  work but the assignment alone cannot authorize execution. Unresolved cases
+  [stop scheduling for review](../RECOVERY.md#legacy-cost-admission-review).
+  The reservation object and executor wire format are unchanged.
+- New `approval.requested` events from the gate include optional
+  `wait_seconds` and `rules_event_id` fields. Omission preserves the legacy
+  behavior. An explicit null revision means the gate saw no eligible rules;
+  a new rule installed before the request commits invalidates that observation.
 
 Core v2 topics:
 
@@ -135,7 +161,7 @@ Core v2 topics:
 | `workflow.paused` | PM | Acknowledges the request-time assignment snapshot; replay interrupts only assignments that still match |
 | `workflow.policy_set` | PM/operator | Materializes or changes immutable workflow concurrency and budget policy |
 | `agent.policy_set` | PM/operator | Materializes or changes immutable concurrency policy for one logical agent |
-| `workflow.usage_recorded` | telemetry sink | Carries compact validated model usage into workflow accounting |
+| `workflow.usage_recorded` | bus on behalf of worker | Commits compact usage with a completed or failed model call; `caused_by` identifies that terminal event |
 | `workflow.resume_requested` | human/agent | Requests that a paused workflow continue |
 | `workflow.resumed` | PM | Re-enables ordinary reconciliation for the workflow |
 | `decision.needed` | PM | Requests one human decision for a blocked attempt |
@@ -154,10 +180,39 @@ changes task state or ownership.
 
 | Topic | Emitted by | Purpose |
 |---|---|---|
-| `approval.requested` | worker | Asks a human before one tool call of the worker's current attempt |
+| `approval.requested` | worker | Asks a human before one tool call; the gate records its `wait_seconds` |
 | `approval.resolved` | human | Allows or denies one request; never the requesting worker, at most once |
+| `approval.expired` | requesting worker | Closes an unanswered request on `timeout` or when `stopped` |
 | `approval.rule_applied` | worker | Records that a standing rule settled a call, and which rule |
 | `approval.rules_set` | human | Replaces one workflow's standing allow and deny rules |
+
+The first write for a call uses the latest workflow rule set that was not
+published by the requesting worker. An empty set counts as a new revision.
+`approval.rule_applied` names that event in both `rules_event_id` and
+`caused_by`. New gates also include `rules_event_id` on `approval.requested`
+(`null` when no eligible set exists); its `caused_by` remains the assignment.
+Older requests without the field have no revision check.
+
+If a newer revision wins the write race, the bus returns HTTP 422 with
+`X-Logplane-Error: stale_approval_rules`. It records nothing and leaves
+the call's idempotency key available. The gate retries once with the same
+call ID and deadline. Repeated changes deny the call. The gate matches the
+full tool input summary. When the stored summary is shortened for display,
+the bus checks the revision, tool, rule membership and unconditional denies;
+it cannot reconstruct the omitted text from the digest.
+
+Both a resolution and an expiry reference the original request via `caused_by`.
+Only one can be recorded. A new answer must be timestamped **before** the
+request's `ts + wait_seconds`, even if no hook remains to publish the expiry.
+This limit applies to new answers, not to rereading a timely one.
+Requests without `wait_seconds` (including v0.15.x history) have no inferred
+timeout. Upgrade the bus before workers that publish the new request fields.
+
+The bus checks the current assignment and worker instance in the same write
+transaction as a new request, rule application or human answer. A worker can
+still close an unanswered request with `approval.expired` after losing the
+assignment. An identical retry can return an old receipt; the gate checks
+ownership again before using any receipt to allow a call.
 
 Telemetry topics are also validated and deliberately excluded from PM replay:
 

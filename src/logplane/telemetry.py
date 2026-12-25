@@ -5,11 +5,32 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional, Protocol
+from typing import Any, Iterator, Mapping, Optional, Protocol
 
 from logplane.artifacts import ArtifactStore
 from logplane.executors import AssignmentContext
 from logplane.topics import TELEMETRY_TOPICS
+
+
+def model_cost_fields(usage: Mapping[str, Any]) -> Iterator[tuple[str, float]]:
+    """Yield numeric costs in priority order, stopping at a malformed field."""
+    for key in ("cost_usd", "reported_cost_usd", "estimated_cost_usd"):
+        value = usage.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+            return
+        try:
+            if not math.isfinite(value):
+                return
+        except OverflowError:
+            return  # Too large to represent as a finite cost.
+        yield key, value
+
+
+def model_cost_usd(usage: Mapping[str, Any]) -> Optional[float]:
+    """Use the first non-null cost for receipts and summaries, even if it is zero."""
+    return next((amount for _, amount in model_cost_fields(usage)), None)
 
 
 @dataclass(frozen=True)
@@ -55,7 +76,11 @@ class TelemetrySink(Protocol):
 
 
 class BusTelemetrySink:
-    """Publish compact telemetry and optionally externalize captured content."""
+    """Publish compact telemetry and optionally externalize captured content.
+
+    The bus commits the model terminal and its usage receipt together. There
+    is no second write for a worker to lose between publish and shutdown.
+    """
 
     def __init__(
         self,
@@ -110,7 +135,7 @@ class BusTelemetrySink:
         output_content: object = None,
         caused_by: Optional[int] = None,
     ) -> dict:
-        event = self._publish(
+        return self._publish(
             "telemetry.model.completed",
             assignment,
             {
@@ -125,13 +150,6 @@ class BusTelemetrySink:
             caused_by=caused_by or assignment.assignment_event_id,
             idempotency_key=f"telemetry:model:{assignment.assignment_id}:{invocation_id}:completed",
         )
-        self._record_usage(
-            assignment,
-            invocation_id=invocation_id,
-            telemetry_event=event,
-            usage=usage,
-        )
-        return event
 
     def model_failed(
         self,
@@ -148,7 +166,7 @@ class BusTelemetrySink:
         output_content: object = None,
         caused_by: Optional[int] = None,
     ) -> dict:
-        event = self._publish(
+        return self._publish(
             "telemetry.model.failed",
             assignment,
             {
@@ -165,13 +183,6 @@ class BusTelemetrySink:
             caused_by=caused_by or assignment.assignment_event_id,
             idempotency_key=f"telemetry:model:{assignment.assignment_id}:{invocation_id}:failed",
         )
-        self._record_usage(
-            assignment,
-            invocation_id=invocation_id,
-            telemetry_event=event,
-            usage=usage,
-        )
-        return event
 
     def tool_started(
         self,
@@ -283,59 +294,6 @@ class BusTelemetrySink:
             },
             caused_by=caused_by,
             idempotency_key=idempotency_key,
-            correlation_id=assignment.correlation_id,
-            producer=self.producer.to_dict(),
-        )
-
-    def _record_usage(
-        self,
-        assignment: AssignmentContext,
-        *,
-        invocation_id: str,
-        telemetry_event: Mapping[str, Any],
-        usage: Optional[Mapping[str, Any]],
-    ) -> dict:
-        """Mirror only compact accounting data into coordination replay."""
-        values = dict(usage) if isinstance(usage, Mapping) else {}
-        tokens = values.get("total_tokens")
-        if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens < 0:
-            input_tokens = values.get("input_tokens")
-            output_tokens = values.get("output_tokens")
-            if all(
-                isinstance(value, int)
-                and not isinstance(value, bool)
-                and value >= 0
-                for value in (input_tokens, output_tokens)
-            ):
-                tokens = input_tokens + output_tokens
-            else:
-                tokens = None
-        cost = values.get("cost_usd", values.get("estimated_cost_usd"))
-        if (
-            not isinstance(cost, (int, float))
-            or isinstance(cost, bool)
-            or not math.isfinite(cost)
-            or cost < 0
-        ):
-            cost = None
-        telemetry_event_id = telemetry_event.get("id")
-        if not isinstance(telemetry_event_id, int) or isinstance(
-            telemetry_event_id, bool
-        ) or telemetry_event_id <= 0:
-            raise ValueError("telemetry publisher returned an invalid event id")
-        return self.bus.publish(
-            "workflow.usage_recorded",
-            {
-                "task_id": assignment.task_id,
-                "assignment_id": assignment.assignment_id,
-                "worker_instance_id": assignment.worker_instance_id,
-                "invocation_id": invocation_id,
-                "telemetry_event_id": telemetry_event_id,
-                "tokens": tokens,
-                "cost_usd": cost,
-            },
-            caused_by=telemetry_event_id,
-            idempotency_key=f"accounting:model:{assignment.assignment_id}:{invocation_id}:terminal",
             correlation_id=assignment.correlation_id,
             producer=self.producer.to_dict(),
         )

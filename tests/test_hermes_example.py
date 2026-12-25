@@ -13,6 +13,7 @@ from unittest.mock import ANY, Mock, patch
 from examples.hermes.hermes_executor import HermesExecutor
 from examples.hermes import code_review, live_smoke, run_worker
 from logplane.artifacts import ArtifactStore
+from logplane.telemetry import model_cost_usd
 from logplane.demo import DemoError, Harness
 from logplane.executors import (
     AssignmentContext,
@@ -191,6 +192,29 @@ class HermesExecutorTests(unittest.TestCase):
         telemetry.model_completed.side_effect = RuntimeError("telemetry offline")
         unaffected = executor.execute(assignment())
         self.assertIsInstance(unaffected, Completed)
+
+    def test_usage_filter_preserves_cost_precedence_and_real_zero(self):
+        for primary, reported, expected in (
+            (None, 0.05, 0.05), (None, 0, 0), (0, 0.05, 0),
+            (None, None, 0.15), (None, "private", None), (10**400, 0.05, None),
+        ):
+            with self.subTest(primary=primary, reported=reported):
+                usage = {"cost_usd": primary, "reported_cost_usd": reported,
+                         "estimated_cost_usd": 0.15, "total_tokens": 12, "unknown": "private"}
+                telemetry = Mock()
+                telemetry.model_started.return_value = {"id": 88}
+                callback = Mock()
+                executor = self.make_executor(
+                    {"status": "completed", "summary": "done"},
+                    environment={"FAKE_HERMES_USAGE": json.dumps(usage)},
+                    telemetry_sink=telemetry, usage_callback=callback,
+                )
+                self.assertIsInstance(executor.execute(assignment()), Completed)
+                forwarded = telemetry.model_completed.call_args.kwargs["usage"]
+                self.assertEqual(expected, model_cost_usd(forwarded))
+                self.assertEqual(12, forwarded["total_tokens"])
+                self.assertNotIn("private", str(forwarded))
+                callback.assert_called_once_with("task:7:attempt:1", forwarded)
 
     def test_prompt_marks_human_decisions_as_authoritative(self):
         prompt = HermesExecutor.build_prompt(

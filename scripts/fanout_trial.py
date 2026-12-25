@@ -17,13 +17,17 @@ planning pass costs against this run's own event log.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
+from datetime import datetime, timezone
 import json
 import math
 import platform
+import sqlite3
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -32,7 +36,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from logplane.client import BusClient  # noqa: E402
-from logplane.executors import Completed, PermanentFailure  # noqa: E402
+from logplane.executors import Completed, PermanentFailure, RetryableFailure  # noqa: E402
 from logplane.limits import MAX_TASK_DEPENDENCIES  # noqa: E402
 
 CAPABILITY = "fanout-trial"
@@ -48,9 +52,27 @@ class FanoutExecutor:
 
     def __init__(self, work_seconds: float):
         self.work_seconds = work_seconds
+        self._lock = threading.Lock()
+        self._interrupts: dict[str, threading.Event] = {}
+
+    def _interrupt(self, assignment_id: str) -> threading.Event:
+        # Revocation can arrive just before execute() enters the adapter.
+        with self._lock:
+            return self._interrupts.setdefault(assignment_id, threading.Event())
+
+    def cancel(self, assignment_id: str) -> None:
+        self._interrupt(assignment_id).set()
+        worker_log(f"cancelled {assignment_id}")
 
     def execute(self, assignment):
-        time.sleep(self.work_seconds)
+        aid = assignment.assignment_id
+        try:
+            if self._interrupt(aid).wait(self.work_seconds):
+                # The runtime suppresses the outcome of a revoked attempt.
+                return RetryableFailure("cancelled", "stand-in work interrupted")
+        finally:
+            with self._lock:
+                self._interrupts.pop(aid, None)
         kind = assignment.context.get("kind")
         if kind == "root":
             return Completed("root", {"count": 0, "total": 0})
@@ -63,18 +85,46 @@ class FanoutExecutor:
         return PermanentFailure("fanout_unknown_kind", f"unknown task kind {kind!r}")
 
 
+def worker_log(message: str) -> None:
+    print(datetime.now(timezone.utc).isoformat(timespec="milliseconds"), message, flush=True)
+
+
 def run_worker(args) -> int:
     from logplane.runtime import WorkerRuntime
 
     with BusClient(args.url, actor=args.name, offset_dir=Path(args.offsets)) as bus:
         runtime = WorkerRuntime(bus, name=args.name, executor=FanoutExecutor(args.work_seconds),
                                 capabilities=[CAPABILITY], capacity=args.capacity,
-                                heartbeat_seconds=args.heartbeat, log=lambda message: None)
+                                heartbeat_seconds=args.heartbeat, log=worker_log)
         try:
             runtime.run()
         except KeyboardInterrupt:
             pass
+        worker_log(f"[{args.name}] stopped with exit code {runtime.exit_code}")
         return runtime.exit_code
+
+
+def check_processes(harness) -> None:
+    from logplane.demo import DemoError
+
+    for name in ("bus", "pm"):
+        code = harness.processes[name].poll()
+        if code is not None:
+            raise DemoError(f"{name} exited with status {code}; see {harness.logs}")
+    workers = {name: proc.poll() for name, proc in harness.processes.items() if name.startswith("fanout-")}
+    if workers and all(code is not None for code in workers.values()):
+        raise DemoError(f"all fan-out workers exited: {workers}; see {harness.logs}")
+
+
+def trial_events(config_path: Path) -> list[dict]:
+    """Read a consistent local snapshot even if new HTTP connections fail."""
+    from logplane.bus import row_to_dict
+    from logplane.local_config import LocalConfig
+
+    database = LocalConfig.from_file(config_path).database_path
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        return [row_to_dict(row) for row in conn.execute("SELECT * FROM events ORDER BY id")]
 
 
 def percentile(values: list[float], fraction: float) -> float:
@@ -276,6 +326,7 @@ def main(argv=None) -> int:
                       "work_seconds": args.work_seconds, "python": platform.python_version(),
                       "platform": platform.platform()}
     events: list[dict] = []
+    bus = None
     try:
         harness.start_bus()
         harness.start_pm()
@@ -328,25 +379,24 @@ def main(argv=None) -> int:
         run_started = time.monotonic()
         deadline = run_started + timeout
         last_report = run_started
-        final_end_topics = (
-            "task.completed", "task.failed", "task.dependency_failed",
-            "task.cancelled", "task.deadline_exceeded", "task.superseded",
-            "task.blocked",
-        )
+        failure_topics = (*BAD_TOPICS, "task.cancelled", "task.deadline_exceeded", "task.superseded")
         observer = ObserverClient(harness.url)
         try:
             cursor = 0
             completed_count = 0
             final_done = False
             while not final_done:
+                check_processes(harness)
                 for event in observer.query_all(
                     after_id=cursor,
-                    topics=list(final_end_topics),
+                    topics=["task.completed", *failure_topics],
                     correlation_id=submit.workflow,
                 ):
                     cursor = max(cursor, event["id"])
-                    if event["topic"] == "task.completed":
-                        completed_count += 1
+                    if event["topic"] in failure_topics:
+                        raise DemoError(f"clean trial invalidated by {event['topic']}#{event['id']} "
+                                        f"on task {event['payload'].get('task_id')}; see {harness.logs}")
+                    completed_count += 1
                     if (event.get("payload") or {}).get("task_id") == final_task:
                         final_done = True
                 if final_done:
@@ -361,8 +411,7 @@ def main(argv=None) -> int:
                 time.sleep(1.0)
         finally:
             observer.close()
-            bus.close()
-        events = harness.events()
+        events = trial_events(harness.config_path)
         assignments = [e for e in events if e["topic"] == "task.assigned"]
         completions = [e for e in events if e["topic"] == "task.completed"]
         run_seconds = (completions[-1]["ts"] - assignments[0]["ts"]) if completions and assignments else 0.0
@@ -385,13 +434,24 @@ def main(argv=None) -> int:
     except Exception as exc:
         evidence["error"] = f"{type(exc).__name__}: {exc}"
     finally:
+        if bus is not None:
+            bus.close()
+        evidence["exited_before_cleanup"] = {
+            name: code for name, proc in harness.processes.items() if (code := proc.poll()) is not None
+        }
         try:
-            if not events and "bus" in harness.processes:
-                events = harness.events()
-        except Exception:
-            pass
-        harness.stop_all()
-        (root / "events.json").write_text(json.dumps(events) + "\n")
+            harness.stop_all()
+        except Exception as exc:
+            evidence["passed"] = False
+            evidence["cleanup_error"] = f"{type(exc).__name__}: {exc}"
+        try:
+            if not events:
+                events = trial_events(harness.config_path)
+            (root / "events.json").write_text(json.dumps(events) + "\n")
+            evidence["events_exported"] = len(events)
+        except Exception as exc:
+            evidence["passed"] = False
+            evidence["export_error"] = f"{type(exc).__name__}: {exc}"
         (root / "summary.json").write_text(json.dumps(evidence, indent=2) + "\n")
 
     print()
@@ -411,8 +471,9 @@ def main(argv=None) -> int:
                   "slots busy"
                   + (f", {plan['after_next_completion_ms']} ms after the next completion"
                      if "after_next_completion_ms" in plan else ""))
-    if "error" in evidence:
-        print(f"  error: {evidence['error']}")
+    for key in ("error", "cleanup_error", "export_error"):
+        if key in evidence:
+            print(f"  {key}: {evidence[key]}")
     print(f"Evidence: {root}")
     print(f"FAN-OUT TRIAL: {'PASS' if evidence['passed'] else 'FAIL'}")
     return 0 if evidence["passed"] else 1

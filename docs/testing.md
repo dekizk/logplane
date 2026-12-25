@@ -110,7 +110,7 @@ the repository:
 | The gate hook ran | The first task produced approval events |
 | An allow rule settles a call | `git status` ran with no request |
 | A slow answer does not end the attempt | One request is approved only after more than `--timeout` seconds; the same attempt carries on |
-| An unanswered call is denied | `git add` is never answered; the gate denies it after `--approval-wait` seconds |
+| An unanswered call is denied | `git add` is never answered; the gate records `approval.expired` for that request before the attempt blocks |
 | A denied call never runs | The file it would have staged is still untracked |
 | An expired request cannot be answered | `logplane approve` on that request, after the attempt ended, exits with status 4 and records nothing |
 | Human approvals continue the same attempt | Each exact Write, `git add` and `git commit` has its own human answer before the next call; the commit lands |
@@ -155,6 +155,20 @@ The timings are reported, not judged, unless you pass `--max-refill-seconds`.
 Compare them with `benchmarks/PLANNING_RESULTS.md`, and run the trial on the
 machine you care about: a slow disk or a virtual machine changes the result
 far more than the scheduler does.
+
+The clean trial stops early if its bus or coordinator exits, all workers exit,
+or a task event makes a clean pass impossible (including a lease expiry).
+The stand-in interrupts only the revoked assignment's wait. Recovery is
+useful to test separately, but a successful retry cannot turn an expired
+attempt into an exactly-once pass.
+
+For a failed run, check `summary.json` for the cause and process exit codes,
+then compare the UTC timestamps in `logs/fanout-*.log` with `logs/pm.log` and
+the heartbeat events. `events.json` comes from a read-only SQLite query, so
+export does not need a new HTTP connection. On failure the export can include
+shutdown events. If export itself fails, keep `.logplane/events.db` and any
+sidecars alongside the logs and check `export_error`. Use a fresh output
+directory for the next attempt.
 
 ## Recording a run
 

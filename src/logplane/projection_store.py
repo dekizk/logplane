@@ -165,6 +165,13 @@ def decode_state(data: str) -> projection.PMState:
     for name, cls in mappings.items():
         if not isinstance(values[name], dict) or not all(type(v) is cls for v in values[name].values()):
             raise ValueError("invalid snapshot record map")
+    reviews = values["legacy_budget_reviews"]
+    if not isinstance(reviews, dict) or any(
+        type(event_id) is not int or event_id <= 0
+        or type(task_id) is not int or task_id not in values["tasks"]
+        for event_id, task_id in reviews.items()
+    ):
+        raise ValueError("invalid snapshot legacy budget reviews")
     vars(state).update(values)
     return state
 

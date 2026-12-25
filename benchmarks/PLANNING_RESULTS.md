@@ -158,3 +158,114 @@ What it shows:
 What it does not show: memory use was not recorded, the laptop was kept awake
 throughout, and the workers were stand-ins. A night of real agents under
 standing approval rules is a separate trial.
+
+## Hardening branch overnight soak, 2026-12-19 to 2026-12-20
+
+**Passed all five checks.** On development commit `019743b`, all 1,022 tasks
+were assigned, started and completed exactly once. No task expired, failed
+or blocked. The dependency references matched the planned graph, and the
+final result counted all 1,000 leaves and summed them to 500,500.
+
+The trial ran on macOS 26.2 (arm64), CPython 3.13.7, from a pinned source
+copy. The [December 2 run](#overnight-soak-on-real-hardware-2026-12-02)
+used the same trial script and parameters: four single-slot stand-ins, one
+root, 1,000 leaves, 20 joins and one final task. No model calls were made.
+
+```sh
+caffeinate -i python -u scripts/fanout_trial.py --tasks 1000 --join-size 50 \
+  --workers 4 --capacity 1 --work-seconds 112 --timeout 36000 --output DIR
+```
+
+| Measure | Dec 2 · v0.15.1 (`9f532e3`) | Dec 19–20 · `019743b` |
+|---|---:|---:|
+| Submission | 3.51 s | 6.53 s |
+| First assignment to final completion | 28,803.90 s | 28,822.45 s |
+| Completion to next assignment, median / p95 / max | 14 / 35 / 106 ms | 14 / 47 / 105 ms |
+| Assignment to start, median / max | 22 / 176 ms | 18 / 192 ms |
+| Planning pass with 1,017 tasks open, all slots busy / after next completion | 0.888 / 4.046 ms | 0.974 / 4.602 ms |
+| Events / heartbeats | 27,021 / 22,924 | 26,453 / 22,356 |
+| Longest heartbeat gap | 5.15 s | 5.61 s |
+| HTTP requests (all 200) / stream connections | 59,457 / 5 | 55,509 / 5 |
+
+Rechecking both event logs reproduced the five results. The 568-event
+difference consists entirely of heartbeats. Total runtime rose by 18.55 s
+over eight hours. Submission and p95 refill time were higher; one run per
+version cannot establish why.
+
+This is a **development baseline**, not release sign-off. It predates the
+approval-rule, cancellation-handoff and aggregate-cost fixes. Exercise those
+cases separately and repeat the clean soak on the frozen candidate.
+
+## Candidate soak, 2026-12-21 to 2026-12-22 — failed
+
+The `22baeb5` wheel and driver used the same overnight parameters as above,
+on macOS 26.2 arm64 with CPython 3.13.7. After ten hours the driver timed
+out. The JSON export was empty, but all 5,288 events were readable from
+SQLite. Replay found 165 completed tasks, 857 open and no active workers.
+
+The coordinator logged seven connection timeouts in two clusters. The
+longest gap between heartbeats from one worker was 170.27 seconds. The
+progress monitor kept receiving HTTP 200s on a reused connection. This
+does not establish why new connections timed out.
+
+Four leases expired during work. The old stand-in slept for 112 seconds
+without a cancellation hook. Each affected worker began shutting down
+about ten seconds after revocation, as required by the runtime's grace
+period. Four replacement assignments expired when those workers stopped.
+No workers remained after 22:04 AEST; the monitor waited until 06:39.
+
+### Follow-up checks, 2026-12-22
+
+The same wheel with a revised driver passed a short recovery trial: six
+injected heartbeat timeouts caused one lease loss. The same worker cancelled
+the old attempt, finished the replacement and ran another task after the
+grace period. No stale outcome was recorded. Separately, stopping both
+workers in an eight-task trial caused an expected failure in 2.49 seconds;
+the driver exported all 19 events. A full-size rehearsal with 0.05-second
+tasks passed all five checks in 28.23 seconds of execution.
+
+These tests do not replace the required clean overnight run.
+
+## v0.16.0 candidate soak, 2026-12-23
+
+**Passed all five checks** on [`31ccc01`](https://github.com/dekizk/logplane/commit/31ccc0157e73ab5df5b71684047ec8d0fb0b235e).
+All 1,022 tasks were assigned, started and completed exactly once. No lease
+expired and no attempt failed or blocked. The dependency references matched
+the planned graph. The final task counted 1,000 leaves and summed them to
+500,500. The four single-slot workers were stand-ins; no model calls were made.
+
+The first run of this same candidate on December 22 **failed** after 81
+completions. Repeated connection timeouts preceded lease expiries on tasks
+83 and 84. The driver stopped early and preserved 3,138 events. After a
+Mac restart, a 75-minute diagnostic completed 6,300 connection probes without
+error. The rerun used the same wheel, driver and lease settings. The clean
+result does not establish the cause of the earlier timeouts.
+
+### Reproduction
+
+macOS 26.2 arm64, CPython 3.13.7, installed Logplane 0.16.0 wheel,
+Uvicorn 0.58.0 (asyncio and h11), HTTPX 0.29.0. Use the driver from
+the same commit in a directory without a source checkout so it imports
+the installed wheel. Choose a new output directory.
+
+```sh
+caffeinate -i python -B -u scripts/fanout_trial.py --tasks 1000 --join-size 50 \
+  --workers 4 --capacity 1 --work-seconds 112 --timeout 36000 --output DIR
+```
+
+| Measure | [v0.15.1 baseline](#overnight-soak-on-real-hardware-2026-12-02) | v0.16.0 candidate |
+|---|---:|---:|
+| Submission | 3.51 s | 2.47 s |
+| First assignment to final completion | 28,803.90 s | 28,798.37 s |
+| Completion to next assignment, median / p95 / max | 14 / 35 / 106 ms | 10 / 21 / 28 ms |
+| Assignment to start, median / max | 22 / 176 ms | 15 / 125 ms |
+| Planning pass with 1,017 tasks open, all slots busy / after next completion | 0.888 / 4.046 ms | 0.833 / 3.638 ms |
+| Exported events / heartbeats | 27,021 / 22,924 | 27,053 / 22,956 |
+| Longest heartbeat gap | 5.15 s | 5.06 s |
+| HTTP responses (all 200) / stream connections | 59,457 / 5 | 59,469 / 5 |
+
+Re-running the verifier on the exported events reproduced all five checks.
+The export matched the first 27,053 SQLite rows exactly; only four orderly
+worker stops followed. SQLite's integrity check passed. The logs showed no
+connection timeout, failed heartbeat or stream reconnect. The timings
+describe these two runs, not a controlled performance comparison.

@@ -23,7 +23,7 @@ require a passing package-install smoke, not just tests in an editable checkout.
 
 | Surface | Current baseline | Compatibility boundary |
 | --- | --- | --- |
-| Package | `0.15.1` release | Pre-1.0 changes must be documented; do not infer a 1.x guarantee yet |
+| Package | [Published releases](https://pypi.org/project/logplane/) | Pre-1.0 changes must be documented; do not infer a 1.x guarantee yet |
 | Python integration | Names exported by `logplane`, `logplane.adapters`, `logplane.protocol` | Documented constructors, methods, typed outcomes, and effect identity |
 | Executor wire format | `agent-bus.executor` v1 | Selected envelope version is explicit; headers are strict |
 | Event envelope | Built-in writes use schema v2 | History is immutable; acceptance and replay semantics are part of the contract |
@@ -73,13 +73,17 @@ to freeze their private members. Repository examples are source assets, not inst
 | 0 | Command succeeded; inspect the result for task/diagnostic state |
 | 2 | Invalid usage/configuration, transport failure, or rejected operation |
 | 3 | Lookup did not find the requested task/workflow |
-| 4 | An adapter probe fails/times out, a storage audit fails, or replay rejects a recorded operator intent |
+| 4 | An adapter probe fails/times out, a storage audit reports issues, or an operator intervention is stale or refused |
 | 130 | Interrupted by the operator |
 
 Zero does not mean a submitted task completed, or that all doctor checks are
 healthy: read `--json` and the check/state fields. Errors currently go to stderr
 and need not be JSON even when `--json` was selected. Unexpected crashes are not
 a stable error protocol. Tail output is a stream, not one JSON document.
+
+Long-running workers have [separate exit statuses](docs/operations.md#bounded-retries-and-terminal-failure):
+0 for an orderly stop, 75 for a bus connectivity failure, and 1 for other
+worker failures.
 
 ## Upgrade, downgrade, and deployment versions
 
@@ -92,6 +96,17 @@ a stable error protocol. Tail output is a stream, not one JSON document.
    adapters can remain on their explicitly supported wire version.
 4. Start the bus to run transactional migrations, then PM/workers; verify
    doctor, pending work, and representative task/workflow output.
+
+For v0.16.0, upgrade the bus before starting the
+matching workers. New approval requests carry their wait limit and the
+[observed rules revision](docs/events.md#additive-fields-and-historical-rows).
+Older requests without these fields remain readable. Model usage is now
+committed by the bus. Startup can append
+[missing usage receipts](RECOVERY.md#upgrading-model-usage-accounting).
+Review the [legacy cost admission checks](RECOVERY.md#legacy-cost-admission-review)
+and [checksum rules](RECOVERY.md#file-checksums-and-stored-artifacts) before
+resuming existing integrations. See the [v0.16.0 release notes](RELEASE_NOTES.md#v0160)
+for changed validation and reporting behaviour.
 
 Indexes may be rebuilt and incompatible snapshots discarded. These operations
 must not rewrite original events. Downgrading binaries over an upgraded live
@@ -155,10 +170,10 @@ Bug fixes can change behavior outside the documented contract.
 Maintenance targets the latest release; no LTS/backport window or response-time
 SLA is promised. The project uses the [MIT License](LICENSE), with copyright
 held by deki and development acknowledgements in [CONTRIBUTORS.md](CONTRIBUTORS.md).
-Trials continue using GitHub source installations; PyPI publication, native
-Windows, and a distributed service remain separate decisions. No package is
-published by selecting a license. The public 1.x promise requires
-the remaining roadmap gates, including independent onboarding evidence.
+Install a published release with `python -m pip install logplane`. Use a
+source checkout for repository examples or to test unreleased changes.
+The public 1.x promise requires the [remaining roadmap gates](ROADMAP.md#remaining-v10-gates),
+including independent onboarding evidence.
 
 Building from source requires setuptools 77.0.3 or newer for standard SPDX
 license metadata. Isolated builds install that build dependency automatically;
@@ -172,19 +187,27 @@ From a development checkout with a supported Python:
 python -m pip install -r requirements-dev.txt
 python -m pip install -e .
 python -m pytest -q
-python -m build
-python scripts/check_release.py --wheel dist/logplane-0.13.0-py3-none-any.whl
+python -m build --outdir dist/check
+python scripts/check_release.py --wheel dist/check/*.whl
 ```
 
-Use the wheel filename produced by the build if its version differs. The build
-creates an sdist and builds the wheel from it. The check creates a fresh venv,
-installs the wheel/dependencies, verifies import origins, and exercises a
-successful and timed-out CLI adapter check plus a credential-free live task
-outside the checkout. It also checks discovery, human response, retry, and
-cancellation through a small live worker, including duplicate commands, and
-runs released-database upgrade tests against the installed package. It downloads dependencies and
-uses only a disposable loopback server; it makes no model calls. It reports the
-retained evidence directory and stops its own processes on success or failure.
+Use a fresh output directory so the glob selects exactly one wheel. The build
+creates a source distribution and builds the wheel from it. The check installs
+that wheel in a new virtual environment and works outside the checkout. It
+downloads dependencies and uses a disposable loopback server, with no model
+calls. It verifies:
+
+- import locations, dependency consistency, version, MIT license and the
+  released-database upgrade fixture;
+- the integration guide's Python imports, protocol messages and adapter
+  configurations, a successful adapter check and a deliberate probe timeout;
+- task completion, discovery, human response, retry, cancellation and
+  duplicate commands, plus the [documented Python worker](docs/integration.md#run-a-python-worker)
+  receiving the word-count task and returning `4 words`.
+
+The runner stops its processes and prints the evidence directory. Check
+`summary.json` for `status: passed` and `integration_guide_verified: true`;
+`guide-task.json` records the worker and its result.
 Pass `--constraints ci/constraints-min.txt` to exercise direct dependency floors.
 GitHub CI uses the same check and uploads its diagnostics; configuring CI is
 not evidence that remote jobs have already passed.

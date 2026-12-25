@@ -3,7 +3,9 @@
 import io
 import json
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -49,7 +51,7 @@ class ApprovalStorageCase(unittest.TestCase):
         self.workflow = self.created["correlation_id"]
         self.assigned = bus.append_event("task.assigned", "pm", {
             "task_id": 1, "assignment_id": ASSIGNMENT_ID, "attempt": 1, "assignee": "coder",
-            "worker_instance_id": "coder-1",
+            "worker_instance_id": "coder-1", "goal": "gated",
         }, caused_by=self.created["id"], idempotency_key=f"assign:{ASSIGNMENT_ID}")
         self.worker = DirectBus("coder")
         self.human = DirectBus("human")
@@ -70,6 +72,12 @@ class ApprovalStorageCase(unittest.TestCase):
     def request(self, **changes):
         return self.worker.publish("approval.requested", self.call(**changes),
                                    caused_by=self.assigned["id"])
+
+    def expire_assignment(self):
+        return bus.append_event("task.assignment_expired", "pm", {
+            "task_id": 1, "assignment_id": ASSIGNMENT_ID, "assignee": "coder",
+            "worker_instance_id": "coder-1", "reason": "worker lease expired",
+        }, caused_by=self.assigned["id"])
 
     def resolve(self, request, actor="human", decision=ALLOW, **extra):
         payload = {"task_id": 1, "assignment_id": ASSIGNMENT_ID,
@@ -120,7 +128,9 @@ class ApprovalContractTests(ApprovalStorageCase):
 
     def test_request_payload_shape_is_exact(self):
         for changes in ({"extra": 1}, {"input_digest": "abc"}, {"summary": "x" * 501},
-                        {"tool_name": ""}):
+                        {"rules_event_id": True}, {"rules_event_id": 0},
+                        {"tool_name": ""}, {"wait_seconds": 0}, {"wait_seconds": True},
+                        {"wait_seconds": float("nan")}, {"wait_seconds": float("inf")}):
             with self.subTest(changes=changes):
                 with self.assertRaises(bus.EventValidationError):
                     self.request(**changes)
@@ -139,6 +149,64 @@ class ApprovalContractTests(ApprovalStorageCase):
         with self.assertRaisesRegex(bus.EventValidationError, "already resolved"):
             self.resolve(request, decision=ALLOW)
         self.assertEqual(1, len(bus.fetch_after(0, ["approval.resolved"])))
+
+    def test_bus_refuses_stale_requests_rules_and_answers_but_accepts_cleanup(self):
+        request = self.request()
+        rules = self.set_rules(allow=["Read"])
+        self.expire_assignment()
+        with self.assertRaisesRegex(bus.EventValidationError, "no longer active"):
+            self.request(approval_id="new")
+        with self.assertRaisesRegex(bus.EventValidationError, "no longer active"):
+            self.worker.publish("approval.rule_applied", {
+                **self.call(approval_id="other", tool_name="Read"),
+                "rules_event_id": rules["id"], "rule": "Read", "decision": ALLOW,
+            }, caused_by=rules["id"])
+        with self.assertRaisesRegex(bus.EventValidationError, "no longer active"):
+            self.resolve(request)
+        self.worker.publish("approval.expired", {
+            "task_id": 1, "assignment_id": ASSIGNMENT_ID,
+            "approval_id": request["payload"]["approval_id"], "reason": "stopped",
+        }, caused_by=request["id"])
+        self.assertEqual([], bus.fetch_after(0, ["approval.resolved", "approval.rule_applied"]))
+
+    def test_bus_refuses_a_late_answer_even_if_the_hook_disappeared(self):
+        request = self.request(wait_seconds=5)
+        with patch.object(bus.time, "time", return_value=request["ts"] + 5):
+            with self.assertRaisesRegex(bus.EventValidationError, "expired"):
+                self.resolve(request)
+        self.assertEqual([], bus.fetch_after(0, ["approval.resolved"]))
+
+    def test_only_the_requester_can_expire_a_pending_call(self):
+        request = self.request()
+        expiry = {"task_id": 1, "assignment_id": ASSIGNMENT_ID,
+                  "approval_id": request["payload"]["approval_id"], "reason": "stopped"}
+        with self.assertRaises(bus.EventValidationError):
+            self.human.publish("approval.expired", expiry, caused_by=request["id"])
+        with self.assertRaises(bus.EventValidationError):
+            self.worker.publish("approval.expired", {**expiry, "approval_id": "other"},
+                                caused_by=request["id"])
+        self.worker.publish("approval.expired", expiry, caused_by=request["id"])
+        with self.assertRaisesRegex(bus.EventValidationError, "expired"):
+            self.resolve(request)
+        other = self.request(approval_id="b")
+        self.resolve(other)
+        with self.assertRaisesRegex(bus.EventValidationError, "already resolved"):
+            self.worker.publish("approval.expired", {**expiry, "approval_id": "b"},
+                                caused_by=other["id"])
+
+    def test_bus_rechecks_ownership_after_acquiring_the_write_lock(self):
+        request = self.request()
+        advance = bus._advance_approval_history
+
+        def read_then_revoke(conn, history):
+            advance(conn, history)
+            if not conn.in_transaction:
+                self.expire_assignment()
+
+        with patch.object(bus, "_advance_approval_history", read_then_revoke):
+            with self.assertRaisesRegex(bus.EventValidationError, "no longer active"):
+                self.resolve(request)
+        self.assertEqual([], bus.fetch_after(0, ["approval.resolved"]))
 
     def test_a_resolution_must_match_a_real_request(self):
         request = self.request()
@@ -173,6 +241,52 @@ class ApprovalContractTests(ApprovalStorageCase):
         applied["rules_event_id"] = real["id"]
         self.assertEqual(real["id"], self.worker.publish(
             "approval.rule_applied", applied, caused_by=real["id"])["caused_by"])
+
+    def test_bus_checks_the_rule_revision_inside_the_write_transaction(self):
+        rule = self.set_rules(allow=["Bash"])
+        payload = {**self.call(), "decision": ALLOW, "rule": "Bash", "rules_event_id": rule["id"]}
+        advance = bus._advance_approval_history
+
+        def change_before_lock(conn, history):
+            advance(conn, history)
+            if not conn.in_transaction:
+                self.set_rules(deny=["Bash"])
+
+        with patch.object(bus, "_advance_approval_history", change_before_lock):
+            with self.assertRaisesRegex(bus.EventValidationError, "rules changed"):
+                self.worker.publish("approval.rule_applied", payload, caused_by=rule["id"])
+        self.assertEqual([], bus.fetch_after(0, ["approval.rule_applied"]))
+
+    def test_rule_receipt_retry_precedes_current_rule_check(self):
+        old = self.set_rules(allow=["Bash"])
+        payload = {**self.call(), "decision": ALLOW, "rule": "Bash", "rules_event_id": old["id"]}
+        options = {"caused_by": old["id"], "idempotency_key": "approval:call-1"}
+        original = self.worker.publish("approval.rule_applied", payload, **options)
+        self.set_rules()
+        self.assertEqual(original, self.worker.publish("approval.rule_applied", payload, **options))
+        with self.assertRaisesRegex(bus.EventValidationError, "rules changed"):
+            self.worker.publish("approval.rule_applied", {**payload, "approval_id": "new"},
+                                caused_by=old["id"], idempotency_key="approval:call-2")
+
+    def test_other_workflow_and_own_rules_do_not_invalidate_a_claim(self):
+        rules = self.set_rules(allow=["Bash"])
+        self.set_rules(deny=["Bash"], actor="coder")
+        other = self.human.publish("task.created", {"title": "another workflow"})
+        self.human.publish("approval.rules_set", {
+            "allow": [], "deny": [{"tool": "Bash"}], "reason": "unrelated",
+        }, correlation_id=other["correlation_id"])
+        applied = self.worker.publish("approval.rule_applied", {
+            **self.call(), "decision": ALLOW, "rule": "Bash", "rules_event_id": rules["id"],
+        }, caused_by=rules["id"])
+        self.assertEqual(rules["id"], applied["caused_by"])
+
+    def test_bus_refuses_mismatched_verdict_even_with_current_rules_id(self):
+        rules = self.set_rules(allow=["Bash"], deny=["Bash:git push*"])
+        for decision, rule in ((ALLOW, "Bash"), (DENY, "Read")):
+            with self.subTest(decision=decision), self.assertRaises(bus.EventValidationError):
+                self.worker.publish("approval.rule_applied", {
+                    **self.call(), "decision": decision, "rule": rule, "rules_event_id": rules["id"],
+                }, caused_by=rules["id"])
 
     def test_an_agent_cannot_answer_its_own_decision(self):
         blocked = bus.append_event("task.blocked", "coder", {
@@ -264,6 +378,343 @@ class RuleTests(unittest.TestCase):
 
 
 class ApprovalGateTests(ApprovalStorageCase):
+    def test_deny_replacing_allow_before_commit_wins_and_survives_replay(self):
+        old = self.set_rules(allow=["Read"])
+        publish = self.worker.publish
+        replaced = []
+
+        def replace_before_append(topic, payload, **options):
+            if topic == "approval.rule_applied" and options["caused_by"] == old["id"]:
+                replaced.append(self.set_rules(deny=["Read"]))
+            return publish(topic, payload, **options)
+
+        with patch.object(self.worker, "publish", replace_before_append):
+            result = self.gate().check("Read", {"file_path": "notes"}, call_id="one")
+        self.assertEqual((DENY, "rule"), (result.decision, result.source))
+        applied, = bus.fetch_after(0, ["approval.rule_applied", "approval.requested"])
+        self.assertEqual(replaced[0]["id"], applied["caused_by"])
+        self.assertEqual(result.event_id, applied["id"])
+        self.assertEqual(DENY, applied["payload"]["decision"])
+        self.set_rules(allow=["Read"])
+        bus.init_db()
+        self.assertEqual(result, self.gate().check("Read", {"file_path": "notes"}, call_id="one"))
+        self.assertEqual([applied], bus.fetch_after(0, ["approval.rule_applied"]))
+
+    def test_concurrent_hook_settling_under_new_rules_wins_before_old_hook_appends(self):
+        old = self.set_rules(allow=["Read"])
+        publish = self.worker.publish
+        ready, resume = threading.Event(), threading.Event()
+
+        def delayed_publish(topic, payload, **options):
+            if topic == "approval.rule_applied" and options["caused_by"] == old["id"]:
+                ready.set()
+                self.assertTrue(resume.wait(5))
+            return publish(topic, payload, **options)
+
+        with patch.object(self.worker, "publish", delayed_publish), ThreadPoolExecutor(1) as pool:
+            first = pool.submit(self.gate().check, "Read", call_id="one")
+            try:
+                self.assertTrue(ready.wait(5))
+                self.set_rules(deny=["Read"])
+                winner = self.gate().check("Read", call_id="one")
+            finally:
+                resume.set()
+            self.assertEqual((DENY, "rule"), (winner.decision, winner.source))
+            self.assertEqual(winner, first.result(timeout=5))
+        self.assertEqual(1, len(bus.fetch_after(0, ["approval.rule_applied", "approval.requested"])))
+
+    def test_http_gate_retries_only_a_tagged_stale_rule_refusal(self):
+        from fastapi.testclient import TestClient
+
+        self.set_rules(allow=["Read"])
+        replies = []
+        with patch.object(bus, "API_TOKEN", None), TestClient(bus.app) as client:
+            def publish(topic, payload, **options):
+                if not replies:
+                    self.set_rules(deny=["Read"])
+                response = client.post("/events", json={
+                    "topic": topic, "actor": self.worker.actor, "payload": payload, **options,
+                })
+                replies.append((response.status_code, response.headers.get("X-Logplane-Error")))
+                response.raise_for_status()
+                return response.json()
+
+            with patch.object(self.worker, "publish", publish):
+                result = self.gate().check("Read", call_id="one")
+        self.assertEqual([(422, "stale_approval_rules"), (200, None)], replies)
+        self.assertEqual((DENY, "rule"), (result.decision, result.source))
+
+    def test_repeated_changes_are_bounded_and_fail_closed(self):
+        self.set_rules(allow=["Read"])
+        publish = self.worker.publish
+        claims = []
+
+        def change_each_time(topic, payload, **options):
+            claims.append(options["idempotency_key"])
+            self.set_rules(allow=["Read"])
+            return publish(topic, payload, **options)
+
+        with patch.object(self.worker, "publish", change_each_time):
+            result = self.gate().check("Read")
+        self.assertEqual((DENY, "error"), (result.decision, result.source))
+        self.assertEqual(2, len(claims))
+        self.assertEqual(claims[0], claims[1])
+        self.assertEqual([], bus.fetch_after(0, ["approval.rule_applied", "approval.requested"]))
+
+    def test_a_stale_rule_retry_cannot_restart_the_clock(self):
+        self.set_rules(allow=["Read"])
+        publish = self.worker.publish
+        elapsed = 0
+
+        def delayed(topic, payload, **options):
+            nonlocal elapsed
+            if not elapsed:
+                self.set_rules(allow=["Read"])
+                elapsed = 5
+            return publish(topic, payload, **options)
+
+        with patch.object(self.worker, "publish", delayed):
+            result = self.gate(clock=lambda: elapsed, wait_seconds=5).check("Read", call_id="one")
+        self.assertEqual((DENY, "timeout"), (result.decision, result.source))
+        self.assertEqual([], bus.fetch_after(0, ["approval.rule_applied", "approval.requested"]))
+
+    def test_first_rule_before_request_commit_prevents_stale_human_path(self):
+        publish = self.worker.publish
+
+        def deny_before_request(topic, payload, **options):
+            if topic == "approval.requested":
+                self.set_rules(deny=["Read"])
+            return publish(topic, payload, **options)
+
+        with patch.object(self.worker, "publish", deny_before_request):
+            result = self.gate(sleep=lambda _: self.fail("opened a stale request")).check("Read")
+        self.assertEqual((DENY, "rule"), (result.decision, result.source))
+        self.assertEqual([], bus.fetch_after(0, ["approval.requested"]))
+
+    def test_clearing_an_allow_before_commit_asks_once_and_preserves_the_answer(self):
+        self.set_rules(allow=["Read"])
+        publish = self.worker.publish
+        cleared = []
+
+        def clear_before_claim(topic, payload, **options):
+            if topic == "approval.rule_applied":
+                cleared.append(self.set_rules())
+            return publish(topic, payload, **options)
+
+        def answer(_):
+            request, = bus.fetch_after(0, ["approval.requested"])
+            self.assertEqual(cleared[0]["id"], request["payload"]["rules_event_id"])
+            self.resolve(request, decision=DENY)
+
+        with patch.object(self.worker, "publish", clear_before_claim):
+            result = self.gate(sleep=answer).check("Read", call_id="one")
+        self.assertEqual((DENY, "human"), (result.decision, result.source))
+        self.set_rules(allow=["Read"])
+        self.assertEqual(result, self.gate().check("Read", call_id="one"))
+        self.assertEqual([], bus.fetch_after(0, ["approval.rule_applied"]))
+
+    def test_legacy_allow_already_stale_when_recorded_is_not_replayed(self):
+        old = self.set_rules(allow=["Bash"])
+        self.set_rules(deny=["Bash"])
+        with patch.object(bus, "_check_approval_references", return_value=None):
+            self.worker.publish("approval.rule_applied", {
+                **self.call(), "decision": ALLOW, "rules_event_id": old["id"], "rule": "Bash",
+            }, caused_by=old["id"], idempotency_key=f"approval:{ASSIGNMENT_ID}:c1")
+        self.set_rules(allow=["Bash"])
+        before = bus.fetch_after(0, None)
+        result = self.gate().check("Bash", {"command": "git push"}, call_id="c1")
+        self.assertFalse(result.allowed)
+        self.assertEqual(before, bus.fetch_after(0, None))
+
+    def test_timely_human_decisions_survive_the_wait_deadline_on_reentry(self):
+        for call_id, decision in (("first", ALLOW), ("second", DENY)):
+            with self.subTest(decision=decision):
+                start = self.assigned["ts"] + 1
+
+                def answer(_):
+                    request = bus.fetch_after(0, ["approval.requested"])[-1]
+                    with patch.object(bus.time, "time", return_value=start + 1):
+                        self.resolve(request, decision=decision, reason="reviewed")
+
+                with patch.object(bus.time, "time", return_value=start):
+                    first = self.gate(wait_seconds=5, sleep=answer).check("Read", call_id=call_id)
+                self.assertEqual((decision, "human"), (first.decision, first.source))
+                with (patch.object(bus.time, "time", return_value=start + 10),
+                      patch.object(self.worker, "publish", wraps=self.worker.publish) as publish):
+                    again = self.gate(sleep=lambda _: self.fail("wait restarted")).check(
+                        "Read", call_id=call_id)
+                    self.assertEqual(first, again)
+                    publish.assert_not_called()
+
+    def test_losing_the_lease_before_a_poll_returns_invalidates_a_human_allow(self):
+        def answer_then_expire(_):
+            self.resolve(bus.fetch_after(0, ["approval.requested"])[0])
+            self.expire_assignment()
+
+        answer = self.gate(sleep=answer_then_expire).check("Read", call_id="a")
+        self.assertFalse(answer.allowed)
+        self.assertFalse(self.gate().check("Read", call_id="a").allowed)
+
+    def test_approved_call_is_not_permission_for_a_superseded_task(self):
+        request = self.request()
+        self.resolve(request)
+        self.human.publish("task.created", {
+            "title": "new work", "supersedes_task_id": 1, "supersession_reason": "new intent",
+        })
+        self.assertFalse(self.gate().check("Bash", {"command": "git push"}, call_id="c1").allowed)
+
+    def test_task_pause_stops_a_waiting_call_before_the_pm_acknowledges_it(self):
+        def pause(_):
+            self.human.publish("task.pause_requested", {"task_id": 1, "reason": "hold"})
+
+        result = self.gate(sleep=pause).check("Read", call_id="waiting")
+        self.assertFalse(result.allowed)
+        self.assertEqual(["stopped"], [
+            event["payload"]["reason"] for event in bus.fetch_after(0, ["approval.expired"])
+        ])
+
+    def test_standing_allow_cannot_outlive_the_worker_instance(self):
+        self.set_rules(allow=["Read"])
+        gate = self.gate()
+        self.assertTrue(gate.check("Read", call_id="old").allowed)
+        self.worker.publish("agent.registered", {
+            "name": "coder", "instance_id": "coder-2", "capacity": 1, "capabilities": [],
+        })
+        for call_id in ("old", "new"):
+            self.assertFalse(gate.check("Read", call_id=call_id).allowed)
+        self.assertEqual(1, len(bus.fetch_after(0, ["approval.rule_applied"])))
+
+    def test_exact_assignment_event_is_required_even_for_standing_rules(self):
+        self.set_rules(allow=["Read"])
+        gate = self.gate()
+        gate.assignment_event_id = self.created["id"]
+        self.assertFalse(gate.check("Read").allowed)
+
+    def test_task_deadline_precedes_longer_approval_wait_even_before_pm_ack(self):
+        self.expire_assignment()
+        start = self.assigned["ts"] + 1
+        task = bus.append_event("task.created", "human", {
+            "title": "timed", "deadline_at": start + 5,
+        })
+        assigned = bus.append_event("task.assigned", "pm", {
+            **self.assigned["payload"], "task_id": 2, "assignment_id": "task:2:attempt:1",
+            "deadline_at": start + 5,
+        }, caused_by=task["id"], idempotency_key="assign:task:2:attempt:1")
+        gate = ApprovalGate.for_assignment(
+            self.worker, AssignmentContext.from_event(assigned), wait_seconds=60,
+        )
+        self.human.publish("approval.rules_set", {
+            "allow": [{"tool": "Read"}], "deny": [], "reason": "test",
+        }, correlation_id=task["correlation_id"])
+        with patch.object(bus.time, "time", return_value=start):
+            self.assertTrue(gate.check("Read", call_id="repeat").allowed)
+        with patch.object(bus.time, "time", return_value=start + 5):
+            self.assertFalse(gate.check("Read", call_id="repeat").allowed)
+            self.assertFalse(gate.check("Read", call_id="new").allowed)
+
+    def test_replay_checks_ownership_again_after_reading_a_settled_answer(self):
+        request = self.request()
+        self.resolve(request)
+        query = self.worker.query_all
+
+        def complete_after_read(**options):
+            events = query(**options)
+            if "approval.resolved" in options["topics"]:
+                self.worker.publish("task.completed", {
+                    "task_id": 1, "assignment_id": ASSIGNMENT_ID,
+                    "worker_instance_id": "coder-1", "summary": "finished",
+                }, caused_by=self.assigned["id"])
+            return events
+
+        self.worker.query_all = complete_after_read
+        self.assertFalse(self.gate().check("Bash", {"command": "git push"}, call_id="c1").allowed)
+        self.assertEqual([], bus.fetch_after(0, ["approval.expired"]))
+
+    def test_rule_cannot_allow_after_revocation_during_its_publication(self):
+        self.set_rules(allow=["Read"])
+        publish = self.worker.publish
+
+        def publish_then_expire(topic, *args, **kwargs):
+            result = publish(topic, *args, **kwargs)
+            if topic == "approval.rule_applied":
+                self.expire_assignment()
+            return result
+
+        self.worker.publish = publish_then_expire
+        self.assertFalse(self.gate().check("Read", call_id="a").allowed)
+
+    def test_human_answer_survives_a_new_opposite_rule_and_a_new_gate(self):
+        def answer(_):
+            request = bus.fetch_after(0, ["approval.requested"])[-1]
+            self.resolve(request, decision=DENY, reason="not this file")
+
+        first = self.gate(sleep=answer).check("Read", {"path": "report"}, call_id="a")
+        self.assertEqual((DENY, "human"), (first.decision, first.source))
+        self.set_rules(allow=["Read"])
+        again = self.gate().check("Read", {"path": "report"}, call_id="a")
+        self.assertEqual(first, again)
+        self.assertEqual([], bus.fetch_after(0, ["approval.rule_applied"]))
+        self.assertTrue(self.gate().check("Read", {"path": "report"}, call_id="b").allowed)
+
+    def test_rule_answer_survives_rule_change_and_removal(self):
+        self.set_rules(allow=["Read"])
+        first = self.gate().check("Read", {"path": "report"}, call_id="a")
+        self.assertTrue(first.allowed)
+        for deny in (["Read"], []):
+            self.set_rules(deny=deny)
+            again = self.gate(sleep=lambda _: self.fail("asked twice")).check(
+                "Read", {"path": "report"}, call_id="a")
+            self.assertEqual(first, again)
+        self.assertEqual(1, len(bus.fetch_after(0, ["approval.rule_applied"])))
+        self.assertEqual([], bus.fetch_after(0, ["approval.requested"]))
+
+    def test_pending_request_cannot_be_bypassed_by_a_new_rule(self):
+        request = self.request()
+        self.set_rules(allow=["Bash"])
+        gate = self.gate(sleep=lambda _: self.resolve(request, decision=DENY))
+        result = gate.check("Bash", {"command": "git push"}, call_id="c1")
+        self.assertEqual((DENY, "human"), (result.decision, result.source))
+        self.assertEqual(1, len(bus.fetch_after(0, ["approval.requested"])))
+        self.assertEqual([], bus.fetch_after(0, ["approval.rule_applied"]))
+
+    def test_two_hooks_racing_a_rule_change_follow_the_first_claim(self):
+        # The outer hook has chosen to ask a human. Before it can append,
+        # a second hook sees a new rule and records the same call.
+        publish = self.worker.publish
+        winner = []
+
+        def race(topic, payload, **options):
+            if topic == "approval.requested":
+                self.set_rules(allow=["Read"])
+                winner.append(self.gate().check("Read", call_id="shared"))
+            return publish(topic, payload, **options)
+
+        self.worker.publish = race
+        result = self.gate(sleep=lambda _: self.fail("second path opened")).check(
+            "Read", call_id="shared")
+        self.assertEqual([result], winner)
+        self.assertTrue(result.allowed)
+        self.assertEqual([], bus.fetch_after(0, ["approval.requested"]))
+
+    def test_restarted_gate_cannot_extend_an_expired_request(self):
+        request = self.request(wait_seconds=1)
+        with patch.object(bus.time, "time", return_value=request["ts"] + 2):
+            gate = self.gate(wait_seconds=60, sleep=lambda _: self.fail("wait restarted"))
+            result = gate.check("Bash", {"command": "git push"}, call_id="c1")
+        self.assertEqual((DENY, "timeout"), (result.decision, result.source))
+        self.assertEqual(1, len(bus.fetch_after(0, ["approval.requested"])))
+
+    def test_same_call_id_with_different_tool_or_input_is_denied(self):
+        request = self.request()
+        self.resolve(request)
+        self.set_rules(allow=["Read", "Bash"])
+        for tool, data in (("Read", {"command": "git push"}),
+                           ("Bash", {"command": "git push", "extra": "changed"})):
+            with self.subTest(tool=tool):
+                result = self.gate().check(tool, data, call_id="c1")
+                self.assertEqual((DENY, "error"), (result.decision, result.source))
+        self.assertEqual([], bus.fetch_after(0, ["approval.rule_applied"]))
+
     def test_a_human_answer_reaches_the_waiting_call(self):
         for decision in (ALLOW, DENY):
             with self.subTest(decision=decision):
@@ -282,11 +733,100 @@ class ApprovalGateTests(ApprovalStorageCase):
                 self.assertEqual(answered[0]["id"], result.event_id)
 
     def test_nobody_answering_is_a_denial(self):
-        ticks = iter(range(0, 100, 2))
-        result = self.gate(wait_seconds=5, clock=lambda: next(ticks)).check("Bash", {"command": "x"})
+        sleeps = []
+        gate = self.gate(wait_seconds=5, poll_seconds=20,
+                         clock=lambda: sum(sleeps), sleep=sleeps.append)
+        result = gate.check("Read", call_id="late")
         self.assertEqual((DENY, "timeout"), (result.decision, result.source))
-        self.assertEqual("pending", approvals_view(
+        self.assertEqual(1, len(sleeps))
+        self.assertLessEqual(sleeps[0], 5)
+        self.assertEqual("expired", approvals_view(
             bus.fetch_after(0, list(APPROVAL_TOPICS)))[0]["status"])
+        self.set_rules(allow=["Read"])
+        again = self.gate(sleep=lambda _: self.fail("wait restarted")).check("Read", call_id="late")
+        self.assertEqual((DENY, "timeout"), (again.decision, again.source))
+
+    def test_an_allow_returned_by_a_slow_poll_is_not_granted(self):
+        elapsed = 0
+        query = self.worker.query_all
+
+        def slow_query(**options):
+            nonlocal elapsed
+            if "approval.resolved" in options["topics"]:
+                request = bus.fetch_after(0, ["approval.requested"])[0]
+                self.resolve(request)
+                elapsed = 6
+            return query(**options)
+
+        self.worker.query_all = slow_query
+        result = self.gate(clock=lambda: elapsed).check("Read")
+        self.assertEqual((DENY, "timeout"), (result.decision, result.source))
+
+    def test_slow_recheck_of_a_pending_call_is_still_a_live_poll(self):
+        request = self.request(wait_seconds=5)
+        now = request["ts"] + 4
+        query = self.worker.query_all
+
+        def answer_during_read(**options):
+            nonlocal now
+            if "approval.resolved" in options["topics"]:
+                now = request["ts"] + 4.5
+                self.resolve(request)
+                now = request["ts"] + 6
+            return query(**options)
+
+        self.worker.query_all = answer_during_read
+        with patch.object(bus.time, "time", side_effect=lambda: now):
+            result = self.gate(wait_seconds=60).check("Bash", {"command": "git push"}, call_id="c1")
+        self.assertEqual((DENY, "timeout"), (result.decision, result.source))
+
+    def test_stopping_beats_a_human_answer_in_the_same_poll(self):
+        stopped = False
+
+        def answer(_):
+            nonlocal stopped
+            self.resolve(bus.fetch_after(0, ["approval.requested"])[0])
+            stopped = True
+
+        result = self.gate(sleep=answer, should_stop=lambda: stopped).check("Read")
+        self.assertEqual((DENY, "error"), (result.decision, result.source))
+
+    def test_stopping_beats_new_and_replayed_allow_rules(self):
+        self.set_rules(allow=["Read"])
+        self.assertTrue(self.gate().check("Read", call_id="first").allowed)
+        stopped = self.gate(should_stop=lambda: True)
+        for call_id in ("first", "second"):
+            self.assertFalse(stopped.check("Read", call_id=call_id).allowed)
+        self.assertEqual(1, len(bus.fetch_after(0, ["approval.rule_applied"])))
+
+    def test_stop_or_deadline_during_rule_publication_prevents_allow(self):
+        self.set_rules(allow=["Read"])
+        publish = self.worker.publish
+        returned = []
+
+        def delayed(*args, **kwargs):
+            returned.append(publish(*args, **kwargs))
+            return returned[-1]
+
+        self.worker.publish = delayed
+        stopped = self.gate(should_stop=lambda: bool(returned)).check("Read")
+        self.assertEqual((DENY, "error"), (stopped.decision, stopped.source))
+        returned.clear()
+        late = self.gate(clock=lambda: 6 if returned else 0).check("Read")
+        self.assertEqual((DENY, "timeout"), (late.decision, late.source))
+
+    def test_standalone_hook_sees_cancellation_without_a_local_stop_callback(self):
+        self.set_rules(allow=["Read"])
+        self.assertTrue(self.gate().check("Read", call_id="old").allowed)
+
+        def answer_then_cancel(_):
+            self.resolve(bus.fetch_after(0, ["approval.requested"])[0])
+            self.human.publish("task.cancel_requested", {"task_id": 1, "reason": "stop"})
+
+        result = self.gate(sleep=answer_then_cancel).check("Write")
+        self.assertFalse(result.allowed)
+        for call_id in ("old", "new"):
+            self.assertFalse(self.gate().check("Read", call_id=call_id).allowed)
 
     def test_standing_rules_settle_calls_without_a_human_and_are_recorded(self):
         rules = self.set_rules(allow=["Bash:git status*"], deny=["Bash:git push*"])
@@ -310,15 +850,18 @@ class ApprovalGateTests(ApprovalStorageCase):
     def test_an_answer_recorded_by_the_worker_itself_is_never_accepted(self):
         # Even if a forged resolution reached history, the gate ignores it.
         forged = []
+        elapsed = 0.0
 
-        def forge(_seconds):
+        def forge(seconds):
+            nonlocal elapsed
+            elapsed += seconds
             if not forged:
                 request = bus.fetch_after(0, ["approval.requested"])[0]
                 with patch.object(bus, "_check_approval_references", lambda *a, **k: None):
                     forged.append(self.resolve(request, actor="coder"))
 
-        ticks = iter(range(0, 100, 2))
-        result = self.gate(sleep=forge, clock=lambda: next(ticks)).check("Bash", {"command": "id"})
+        result = self.gate(sleep=forge, clock=lambda: elapsed).check(
+            "Bash", {"command": "id"})
         self.assertTrue(forged)
         self.assertEqual((DENY, "timeout"), (result.decision, result.source))
         row = approvals_view(bus.fetch_after(0, list(APPROVAL_TOPICS)))[0]
@@ -342,9 +885,12 @@ class ApprovalGateTests(ApprovalStorageCase):
         self.assertEqual((DENY, "error"), (result.decision, result.source))
 
     def test_long_inputs_are_truncated_for_display_but_digested_whole(self):
-        command = "echo " + "x" * 2000
-        self.set_rules(allow=["Bash:echo *"])
-        self.assertTrue(self.gate().check("Bash", {"command": command}).allowed)
+        command = "echo " + "x" * 2000 + " done"
+        self.set_rules(allow=["Bash:echo * done"])
+        first = self.gate().check("Bash", {"command": command}, call_id="long")
+        self.assertTrue(first.allowed)
+        self.set_rules(deny=["Bash"])
+        self.assertEqual(first, self.gate().check("Bash", {"command": command}, call_id="long"))
         payload = bus.fetch_after(0, ["approval.rule_applied"])[0]["payload"]
         self.assertEqual(500, len(payload["summary"]))
         self.assertEqual(input_digest({"command": command}), payload["input_digest"])
@@ -382,6 +928,18 @@ class ClaudeHookTests(ApprovalStorageCase):
         code = gate_module.run_claude_hook(io.StringIO(stdin), out, environment or {}, gate=gate)
         self.assertEqual(0, code)
         return json.loads(out.getvalue())["hookSpecificOutput"]
+
+    def test_hook_is_fenced_when_a_second_attempt_owns_the_same_task(self):
+        self.set_rules(allow=["Read"])
+        call = json.dumps({"tool_name": "Read", "tool_use_id": "same"})
+        self.assertEqual("allow", self.hook(call, self.gate())["permissionDecision"])
+        expiry = self.expire_assignment()
+        second = bus.append_event("task.assigned", "pm", {
+            **self.assigned["payload"], "assignment_id": "task:1:attempt:2", "attempt": 2,
+        }, caused_by=expiry["id"], idempotency_key="assign:task:1:attempt:2")
+        self.assertEqual("deny", self.hook(call, self.gate())["permissionDecision"])
+        current = ApprovalGate.for_assignment(self.worker, AssignmentContext.from_event(second))
+        self.assertEqual("allow", self.hook(call, current)["permissionDecision"])
 
     def test_the_hook_prints_the_gates_decision(self):
         self.set_rules(allow=["Bash:git status"], deny=["Write"])
@@ -534,11 +1092,63 @@ class ApprovalCliTests(ApprovalStorageCase):
         self.assertIn("has expired", err)
         self.assertEqual([], bus.fetch_after(0, ["approval.resolved"]))
 
+    def test_completion_between_cli_precheck_and_answer_is_refused_by_bus(self):
+        from logplane import operator_controls
+        request = self.request()
+        original = operator_controls.read_snapshot
+
+        def read_then_finish(client):
+            snapshot = original(client)
+            self.worker.publish("task.completed", {
+                "task_id": 1, "assignment_id": ASSIGNMENT_ID,
+                "worker_instance_id": "coder-1", "summary": "finished",
+            }, caused_by=self.assigned["id"])
+            return snapshot
+
+        with patch.object(operator_controls, "read_snapshot", read_then_finish):
+            code, _, err = self.run_cli("approve", str(request["id"]))
+        self.assertEqual(4, code)
+        self.assertIn("no longer active", err)
+        self.assertEqual([], bus.fetch_after(0, ["approval.resolved"]))
+
+    def test_timeout_and_stop_close_requests_during_a_live_attempt(self):
+        self.request(approval_id="timed-out", wait_seconds=1)
+        stopped = False
+
+        def stop(_):
+            nonlocal stopped
+            stopped = True
+
+        self.assertFalse(self.gate(wait_seconds=60, sleep=stop, should_stop=lambda: stopped)
+                         .check("Read", call_id="stopped").allowed)
+        self.assertEqual([], json.loads(self.run_cli("approvals", "--json")[1])["approvals"])
+        rows = json.loads(self.run_cli("approvals", "--all", "--json")[1])["approvals"]
+        self.assertEqual(["expired", "expired"], [row["status"] for row in rows])
+        for row in rows:
+            for cmd in ("approve", "deny"):
+                code, _, err = self.run_cli(cmd, str(row["request_event_id"]), "--reason", "late")
+                self.assertEqual(4, code)
+                self.assertIn("has expired", err)
+        self.assertEqual([], bus.fetch_after(0, ["approval.resolved"]))
+
     def test_retrying_the_same_answer_is_idempotent(self):
         request = self.request()
         first = json.loads(self.run_cli("approve", str(request["id"]), "--json")[1])
         again = json.loads(self.run_cli("approve", str(request["id"]), "--json")[1])
         self.assertEqual(first["id"], again["id"])
+
+    def test_timely_answer_remains_idempotent_after_its_deadline(self):
+        request = self.request(wait_seconds=5)
+        with patch.object(bus.time, "time", return_value=request["ts"] + 1):
+            event = self.human.publish("approval.resolved", {
+                "task_id": 1, "assignment_id": ASSIGNMENT_ID,
+                "approval_id": request["payload"]["approval_id"], "decision": ALLOW,
+            }, caused_by=request["id"], idempotency_key=f"operator:approval:{request['id']}")
+        code, out, err = self.run_cli("approve", str(request["id"]), "--json")
+        self.assertEqual(0, code, err)
+        self.assertEqual(event["id"], json.loads(out)["id"])
+        rows = json.loads(self.run_cli("approvals", "--all", "--json")[1])["approvals"]
+        self.assertEqual("allowed", rows[0]["status"])
 
     def test_retrying_the_same_answer_after_attempt_completion_remains_idempotent(self):
         request = self.request()
@@ -567,6 +1177,27 @@ class ApprovalCliTests(ApprovalStorageCase):
         self.assertEqual([], json.loads(self.run_cli("approvals", "--json")[1])["approvals"])
         rows = json.loads(self.run_cli("approvals", "--all", "--json")[1])["approvals"]
         self.assertEqual(["expired"], [row["status"] for row in rows])
+
+    def test_stopped_worker_is_ineligible_before_the_pm_expires_its_assignment(self):
+        request = self.request()
+        self.worker.publish("agent.stopped", {"name": "coder", "instance_id": "coder-1",
+                                              "requested": True})
+        self.assertEqual([], json.loads(self.run_cli("approvals", "--json")[1])["approvals"])
+        self.assertEqual(4, self.run_cli("approve", str(request["id"]))[0])
+        self.set_rules(allow=["Read"])
+        self.assertFalse(self.gate().check("Read").allowed)
+
+    def test_workflow_pause_fences_requests_before_the_pm_acknowledges_it(self):
+        self.set_rules(allow=["Read"])
+        self.assertTrue(self.gate().check("Read", call_id="seen").allowed)
+        request = self.request()
+        self.human.publish("workflow.pause_requested", {"reason": "hold"},
+                           correlation_id=self.workflow)
+        self.assertFalse(self.gate().check("Read", call_id="seen").allowed)
+        self.assertEqual([], json.loads(self.run_cli("approvals", "--json")[1])["approvals"])
+        code, _, err = self.run_cli("approve", str(request["id"]))
+        self.assertEqual(4, code)
+        self.assertIn("has expired", err)
 
     def test_rules_show_set_and_clear(self):
         code, out, _ = self.run_cli("approval-rules", self.workflow)

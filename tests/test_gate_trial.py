@@ -81,6 +81,9 @@ class GateTrialTests(unittest.TestCase):
         self.assertEqual(4, self.summary["expired_answer"]["exit_code"])
         approvals = (self.evidence / "view-approvals.txt").read_text()
         self.assertIn("expired", approvals)
+        trace = json.loads((self.evidence / "approval-events.json").read_text())
+        self.assertEqual([facts["unanswered_request_event_id"]],
+                         [e["caused_by"] for e in trace if e["topic"] == "approval.expired"])
 
     def test_scratch_setup_and_worker_git_leave_caller_untouched(self):
         self.assertEqual("refs/heads/caller-topic", git(self.caller, "symbolic-ref", "HEAD").strip())
@@ -241,6 +244,9 @@ class GateTrialTests(unittest.TestCase):
         self.assertIn("unanswered_call_was_denied_after_the_wait", failed)
 
     def test_an_answered_or_early_denial_is_caught(self):
+        no_expiry = [e for e in self.events if e["topic"] != "approval.expired"]
+        self.assertIn("unanswered_call_was_denied_after_the_wait",
+                      self.failed(self.verify(events=no_expiry)))
         self.assertIn("unanswered_call_was_denied_after_the_wait", self.failed(
             self.verify(approval_wait=self.summary["approval_wait_seconds"] + 30)))
         events = copy.deepcopy(self.events)

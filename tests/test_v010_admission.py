@@ -61,11 +61,11 @@ class AdmissionAgreementTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.tearDown)
 
-    def start_worker(self, worker_bus=None):
+    def start_worker(self, worker_bus=None, *, executor=None, instance_id="alice-1"):
         worker_bus = worker_bus or PollingWorkerBus()
-        executor = RecordingExecutor()
+        executor = executor or RecordingExecutor()
         runtime = WorkerRuntime(
-            worker_bus, name="alice", instance_id="alice-1", executor=executor,
+            worker_bus, name="alice", instance_id=instance_id, executor=executor,
             heartbeat_seconds=0.02, publish_retry_seconds=0.001,
             log=lambda _: None,
         )
@@ -109,6 +109,52 @@ class AdmissionAgreementTests(unittest.TestCase):
             provider="test", model="test", duration_ms=1,
             usage={"total_tokens": tokens, "cost_usd": 0},
         )
+
+    @patch("logplane.runtime.ATTEMPT_CANCEL_GRACE_SECONDS", 0.25)
+    def test_revoked_executor_cannot_hold_the_next_assignment_forever(self):
+        started, release = threading.Event(), threading.Event()
+
+        class Stuck:
+            def execute(self, assignment):
+                started.set()
+                release.wait(10)
+                return Completed("discard me")
+
+        worker_bus, _, old = self.start_worker(executor=Stuck())
+        self.addCleanup(release.set)
+        self.fixture._create("revoked", "cancel this")
+        self.fixture._create("waiting", "still needs a worker")
+        state, cursor = self.fixture._projection()
+        self.reconcile(state, cursor)
+        self.assertTrue(started.wait(2))
+        bus.append_event("task.cancel_requested", "human", {"task_id": 1, "reason": "stop"})
+        cursor.catch_up(DirectPMBus())
+        queued = self.reconcile(state, cursor)[-1]
+        self.assertEqual("task:2:attempt:1", queued["payload"]["assignment_id"])
+        self.wait_for(lambda: worker_bus.seen_id >= queued["id"])
+        self.wait_for(lambda: bool(bus.fetch_after(queued["id"], ["agent.stopped"])))
+        self.assertTrue(old._heartbeat_stop.is_set())
+        self.assertEqual(1, old.exit_code)
+
+        # A new process takes over while the original Python call is still stuck.
+        _, replacement, _ = self.start_worker(instance_id="alice-2")
+        cursor.catch_up(DirectPMBus())
+        self.reconcile(state, cursor)
+        self.wait_for(lambda: bool(bus.fetch_after(queued["id"], ["task.completed"])))
+        self.assertEqual(["task:2:attempt:2"], replacement.assignments)
+        release.set()
+        self.wait_for(lambda: not old._registered)
+        cursor.catch_up(DirectPMBus())
+        events = [e for e in bus.fetch_after(0, list(PM_TOPICS)) if e["id"] <= cursor.last_event_id]
+        self.assertEqual(vars(state), vars(replay_events(events)))
+        cancelled = state.tasks[1]
+        self.assertEqual(("cancelled", 0, 0), (
+            cancelled.status, cancelled.retryable_failures, cancelled.lease_expiries))
+        self.assertEqual("completed", state.tasks[2].status)
+        self.assertEqual(["task:1:attempt:1", "task:2:attempt:2"], [
+            e["payload"]["assignment_id"] for e in events if e["topic"] == "task.started"])
+        self.assertEqual(["task.completed"], [
+            e["topic"] for e in events if e["topic"] in ("task.completed", "task.attempt_failed")])
 
     def test_late_usage_fences_execution_then_policy_extension_recovers(self):
         f = self.fixture

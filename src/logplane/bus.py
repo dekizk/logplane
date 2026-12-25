@@ -30,19 +30,29 @@ from starlette.concurrency import run_in_threadpool
 from logplane.event_validation import (
     CURRENT_SCHEMA_VERSION,
     MAX_CORRELATION_ID_LENGTH,
+    ArtifactSizeConflict,
     EventValidationError,
+    IdempotencyConflict,
+    StaleApprovalRules,
     _is_nonnegative_int,
-    _is_nonnegative_number,
+    _is_nonnegative_number as _is_nonnegative_number,
     _is_positive_int,
     _validate_correlation_id,
     validate_event,
 )
 
+from logplane.approvals import (
+    ApprovalHistory, ApprovalRules, approval_deadline, current_owner, latest_rules, rule_claim_matches,
+)
+from logplane.artifacts import ArtifactError, collect_artifact_refs, iter_artifact_refs
 from logplane.legacy import check_legacy_environment
+from logplane.projection import PROJECTION_TOPICS
 from logplane.scheduling import DEFAULT_TASK_PRIORITY
+from logplane.telemetry import model_cost_usd
 from logplane.version import VERSION
 
 DB_PATH = Path(os.environ.get("LOGPLANE_DB_PATH", Path.cwd() / "events.db"))
+_MODEL_TERMINALS = ("telemetry.model.completed", "telemetry.model.failed")
 
 
 def _read_default_max_retries() -> int:
@@ -108,10 +118,6 @@ async def require_token(request: Request) -> None:
     expected = f"Bearer {API_TOKEN}".encode("utf-8")
     if not secrets.compare_digest(supplied, expected):
         raise HTTPException(status_code=401, detail="invalid or missing bearer token")
-
-class IdempotencyConflict(ValueError):
-    """An idempotency key was reused for a different logical request."""
-
 
 def _validate_query_correlation_id(correlation_id: Optional[str]) -> None:
     try:
@@ -211,6 +217,12 @@ def init_db() -> None:
             WHERE idempotency_key IS NOT NULL
             """
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_usage_parent ON events(caused_by) "
+            "WHERE topic = 'workflow.usage_recorded'"
+        )
+        _init_artifact_sizes(conn)
+        _repair_model_usage(conn)
         # This is a rebuildable uniqueness projection over immutable adoption
         # events. Unlike ordinary idempotency keys, an external origin is
         # process/actor independent: two misconfigured bridge actor names must
@@ -287,6 +299,51 @@ def init_db() -> None:
                         """,
                         (supersedes_task_id, row["id"]),
                     )
+
+
+def _claim_artifact_size(conn: sqlite3.Connection, ref: dict[str, object], event_id: int) -> None:
+    """Both append and backfill hold BEGIN IMMEDIATE through this check and insert."""
+    digest, size = ref["sha256"], ref["size_bytes"]
+    first = conn.execute(
+        "SELECT size_bytes, first_event_id FROM artifact_sizes WHERE sha256=?", (digest,)
+    ).fetchone()
+    if first is None:
+        conn.execute(
+            "INSERT INTO artifact_sizes(sha256, size_bytes, first_event_id) VALUES (?,?,?)",
+            (digest, size, event_id),
+        )
+    elif first["size_bytes"] != size:
+        raise ArtifactSizeConflict(
+            f"conflicting sizes for artifact {digest}: event #{first['first_event_id']} "
+            f"declared {first['size_bytes']} bytes, got {size}"
+        )
+
+
+def _init_artifact_sizes(conn: sqlite3.Connection) -> None:
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_sizes'"
+    ).fetchone() is not None:
+        return
+    conn.execute(
+        "CREATE TABLE artifact_sizes (sha256 TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL, "
+        "first_event_id INTEGER NOT NULL) WITHOUT ROWID"
+    )
+    # Old writers did not maintain this index. Preserve unreadable legacy
+    # rows for the strict recovery audit; never guess between two valid sizes.
+    for row in conn.execute("SELECT id, payload FROM events ORDER BY id"):
+        try:
+            payload = json.loads(row["payload"])
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        try:
+            for ref in iter_artifact_refs(payload, skip_malformed=True):
+                _claim_artifact_size(conn, ref, row["id"])
+        except ArtifactSizeConflict as exc:
+            raise EventValidationError(
+                f"cannot index artifacts at event #{row['id']}: {exc}"
+            ) from exc
 
 
 def _create_task_identity(conn: sqlite3.Connection) -> None:
@@ -411,10 +468,7 @@ def _resolve_correlation_id(
                 raise EventValidationError(
                     "usage accounting parent is malformed"
                 ) from exc
-            if parent["topic"] not in {
-                "telemetry.model.completed",
-                "telemetry.model.failed",
-            }:
+            if parent["topic"] not in _MODEL_TERMINALS:
                 raise EventValidationError(
                     "workflow.usage_recorded must follow terminal model telemetry"
                 )
@@ -432,27 +486,7 @@ def _resolve_correlation_id(
                 raise EventValidationError(
                     "usage accounting identity conflicts with telemetry"
                 )
-            usage = parent_payload.get("usage")
-            usage = usage if isinstance(usage, dict) else {}
-            expected_tokens = usage.get("total_tokens")
-            if not _is_nonnegative_int(expected_tokens):
-                input_tokens = usage.get("input_tokens")
-                output_tokens = usage.get("output_tokens")
-                expected_tokens = (
-                    input_tokens + output_tokens
-                    if _is_nonnegative_int(input_tokens)
-                    and _is_nonnegative_int(output_tokens)
-                    else None
-                )
-            expected_cost = usage.get(
-                "cost_usd", usage.get("estimated_cost_usd")
-            )
-            if not _is_nonnegative_number(expected_cost):
-                expected_cost = None
-            if (
-                payload.get("tokens") != expected_tokens
-                or payload.get("cost_usd") != expected_cost
-            ):
+            if payload != _usage_payload(parent_payload, caused_by):
                 raise EventValidationError(
                     "usage accounting values conflict with telemetry"
                 )
@@ -570,6 +604,28 @@ def _require_own_assignment(
     return assignment
 
 
+def _advance_approval_history(conn: sqlite3.Connection, history: ApprovalHistory) -> None:
+    placeholders = ",".join("?" for _ in PROJECTION_TOPICS)
+    rows = conn.execute(
+        f"SELECT * FROM events WHERE id > ? AND topic IN ({placeholders}) ORDER BY id",
+        (history.cursor, *PROJECTION_TOPICS),
+    )
+    history.consume(row_to_dict(row) for row in rows)
+
+
+def _current_rules(conn: sqlite3.Connection, workflow: Optional[str], actor: str) -> Optional[ApprovalRules]:
+    """Read the newest eligible revision under the same write lock as the claim."""
+    rows = conn.execute(
+        "SELECT * FROM events WHERE topic='approval.rules_set' AND correlation_id=? "
+        "AND actor<>? ORDER BY id DESC", (workflow, actor),
+    )
+    for row in rows:
+        rules = latest_rules([row_to_dict(row)])
+        if rules is not None:
+            return rules
+    return None
+
+
 def _check_approval_references(
     conn: sqlite3.Connection,
     *,
@@ -577,6 +633,8 @@ def _check_approval_references(
     actor: str,
     caused_by: Optional[int],
     payload: dict,
+    timestamp: float,
+    history: Optional[ApprovalHistory],
 ) -> None:
     """Checks on approvals and decisions that need stored history.
 
@@ -584,6 +642,15 @@ def _check_approval_references(
     approval recorded under the requesting worker's own actor is refused here,
     at write time, so existing histories replay exactly as before.
     """
+    def require_active(source: sqlite3.Row, worker: str, call: dict, assignment_event_id: int) -> None:
+        if history is None or not current_owner(
+            history.state, task_id=call["task_id"], assignment_id=call["assignment_id"],
+            assignment_event_id=assignment_event_id, actor=worker,
+            worker_instance_id=call["worker_instance_id"],
+            correlation_id=source["correlation_id"], now=timestamp,
+        ):
+            raise EventValidationError("approval refused: its assignment is no longer active")
+
     if topic == "decision.made":
         assignment = _find_assignment(conn, payload.get("assignment_id"))
         if assignment is not None and json.loads(assignment["payload"]).get("assignee") == actor:
@@ -597,6 +664,13 @@ def _check_approval_references(
             raise EventValidationError(
                 "approval.requested must be caused by its task.assigned event"
             )
+        require_active(assignment, actor, payload, assignment["id"])
+        # Older callers did not supply a revision. New gates also fence the
+        # no-match path, including a first rule replacing no rules at all.
+        if "rules_event_id" in payload:
+            current = _current_rules(conn, assignment["correlation_id"], actor)
+            if payload["rules_event_id"] != (current.event_id if current else None):
+                raise StaleApprovalRules("approval rules changed before the request")
         return
     if topic == "approval.rule_applied":
         assignment = _require_own_assignment(
@@ -615,32 +689,48 @@ def _check_approval_references(
             raise EventValidationError(
                 "approval rules belong to a different workflow"
             )
+        require_active(assignment, actor, payload, assignment["id"])
+        current = _current_rules(conn, assignment["correlation_id"], actor)
+        if current is None or current.event_id != caused_by:
+            raise StaleApprovalRules("approval rules changed before the decision")
+        if not rule_claim_matches(current, payload):
+            raise EventValidationError("approval decision does not match the effective rule")
         return
-    if topic == "approval.resolved":
+    if topic in {"approval.resolved", "approval.expired"}:
         request = conn.execute("SELECT * FROM events WHERE id = ?", (caused_by,)).fetchone()
         if request is None or request["topic"] != "approval.requested":
             raise EventValidationError(
-                "approval.resolved must be caused by an approval.requested event"
+                f"{topic} must be caused by an approval.requested event"
             )
         requested = json.loads(request["payload"])
         for field in ("task_id", "assignment_id", "approval_id"):
             if requested.get(field) != payload.get(field):
                 raise EventValidationError(
-                    f"approval.resolved {field} conflicts with the request"
+                    f"{topic} {field} conflicts with the request"
                 )
-        if request["actor"] == actor:
+        if topic == "approval.expired" and request["actor"] != actor:
+            raise EventValidationError("only the requesting worker can expire an approval")
+        if topic == "approval.resolved" and request["actor"] == actor:
             raise EventValidationError(
                 "an approval cannot be resolved by the agent that requested it"
             )
         existing = conn.execute(
-            "SELECT id FROM events WHERE topic = 'approval.resolved' AND caused_by = ?",
+            "SELECT id, topic FROM events WHERE caused_by = ? "
+            "AND topic IN ('approval.resolved', 'approval.expired') ORDER BY id LIMIT 1",
             (caused_by,),
         ).fetchone()
         if existing is not None:
+            if existing["topic"] == "approval.expired":
+                raise EventValidationError(f"approval request #{caused_by} has expired")
             raise EventValidationError(
                 f"approval request #{caused_by} was already resolved at event "
                 f"#{existing['id']}"
             )
+        deadline = approval_deadline(request["ts"], requested)
+        if topic == "approval.resolved" and deadline is not None and timestamp >= deadline:
+            raise EventValidationError(f"approval request #{caused_by} has expired")
+        if topic == "approval.resolved":
+            require_active(request, request["actor"], requested, request["caused_by"])
 
 
 def _assert_idempotent_match(
@@ -737,6 +827,147 @@ def _recover_concurrent_idempotent_claim(
     return row_to_dict(row)
 
 
+def _insert_event(
+    conn: sqlite3.Connection, timestamp: float, topic: str, actor: str,
+    schema_version: int, key: Optional[str], caused_by: Optional[int],
+    correlation_id: Optional[str], producer: Optional[dict], payload: dict,
+) -> int:
+    cur = conn.execute(
+        """
+        INSERT INTO events
+            (ts, topic, actor, schema_version, idempotency_key, caused_by,
+             correlation_id, producer, payload)
+        VALUES (?,?,?,?,?,?,?,?,?)
+        """,
+        (timestamp, topic, actor, schema_version, key, caused_by, correlation_id,
+         json.dumps(producer, sort_keys=True, separators=(",", ":")) if producer is not None else None,
+         json.dumps(payload, sort_keys=True, separators=(",", ":"))),
+    )
+    assert cur.lastrowid is not None
+    return cur.lastrowid
+
+
+def _usage_payload(terminal: dict, event_id: int) -> dict:
+    """The only model fields that cross into coordinator replay."""
+    usage = terminal.get("usage", {})
+    tokens = usage.get("total_tokens")
+    if not _is_nonnegative_int(tokens):
+        inputs, outputs = usage.get("input_tokens"), usage.get("output_tokens")
+        tokens = (inputs + outputs if _is_nonnegative_int(inputs)
+                  and _is_nonnegative_int(outputs) else None)
+    return {
+        "task_id": terminal["task_id"],
+        "assignment_id": terminal["assignment_id"],
+        "worker_instance_id": terminal["worker_instance_id"],
+        "invocation_id": terminal["invocation_id"],
+        "telemetry_event_id": event_id,
+        "tokens": tokens,
+        "cost_usd": model_cost_usd(usage),
+    }
+
+
+def _append_model_usage(
+    conn: sqlite3.Connection, event: dict, timestamp: float, *, repairing: bool = False
+) -> None:
+    """Append on the caller's transaction, never on a second connection."""
+    correlation_id = event["correlation_id"]
+    if correlation_id is None or event["actor"] == "pm":
+        return
+    terminal = event["payload"]
+    task = _find_task_created(conn, terminal["task_id"])
+    if task is None or task["correlation_id"] != correlation_id:
+        return  # Standalone telemetry has no workflow budget to charge.
+
+    usage = _usage_payload(terminal, event["id"])
+    # Match older sinks' second publish, including its idempotency identity.
+    key = f"accounting:model:{usage['assignment_id']}:{usage['invocation_id']}:terminal"
+    validate_event("workflow.usage_recorded", event["actor"], usage, event["id"], key,
+                   CURRENT_SCHEMA_VERSION, correlation_id, event["producer"])
+    existing = conn.execute(
+        "SELECT id, topic FROM events WHERE actor=? AND idempotency_key=?", (event["actor"], key)
+    ).fetchone()
+    if existing is not None:
+        if repairing and existing["topic"] == "workflow.usage_recorded":
+            # Older writers could record both terminal outcomes for a call.
+            # Never replace an existing charge or bill that invocation twice.
+            return
+        raise IdempotencyConflict(f"model invocation already accounted at event #{existing['id']}")
+    _insert_event(conn, timestamp, "workflow.usage_recorded", event["actor"],
+                  CURRENT_SCHEMA_VERSION, key, event["id"], correlation_id, event["producer"], usage)
+
+
+def _repair_model_usage(conn: sqlite3.Connection) -> None:
+    """Append missing pre-upgrade charges at the head, not in the replayed prefix."""
+    previous = conn.execute(
+        "SELECT value FROM bus_metadata WHERE name='usage_checked_through'"
+    ).fetchone()
+    start = int(previous["value"]) if previous else 0
+    head = conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+    if head <= start:
+        return
+    # Only decode unpaired terminals. The cursor commits with the repairs;
+    # on later starts the indexed lookup only covers the new suffix.
+    for row in conn.execute(
+        """
+        SELECT t.* FROM events t
+        WHERE t.topic IN (?, ?) AND t.id > ? AND t.id <= ?
+          AND t.schema_version = 2 AND t.correlation_id IS NOT NULL AND t.producer IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM events u
+                          WHERE u.topic = 'workflow.usage_recorded' AND u.caused_by = t.id)
+        ORDER BY t.id
+        """, (*_MODEL_TERMINALS, start, head),
+    ):
+        event = row_to_dict(row)
+        _append_model_usage(conn, event, time.time(), repairing=True)
+    conn.execute(
+        "INSERT OR REPLACE INTO bus_metadata(name,value) VALUES ('usage_checked_through',?)",
+        (str(head),),
+    )
+
+
+def _check_embedded_artifacts(conn: sqlite3.Connection, event: dict) -> None:
+    """Check the JSON recovery will see, before committing a new event."""
+    payload = event["payload"]
+    refs: dict[str, dict[str, object]] = {}
+    try:
+        collect_artifact_refs(payload, refs)
+    except ArtifactError:
+        if event["topic"] != "task.assigned" or event["actor"] != "pm":
+            raise
+        # Assignments repeat immutable inputs. An ambiguous pre-upgrade input
+        # must not wedge the coordinator. Exempt only copies verified against
+        # their source events; recovery still reports the original ambiguity.
+        def same_input(original: object, copied: object) -> bool:
+            # Python equality alone would accept true in place of size 1.
+            return json.dumps(original, sort_keys=True) == json.dumps(copied, sort_keys=True)
+
+        created = _find_task_created(conn, payload["task_id"])
+        if created is None or not same_input(
+            json.loads(created["payload"]).get("context", {}), payload.get("context", {})
+        ):
+            raise
+        for answer in payload.get("decisions", []):
+            row = conn.execute(
+                "SELECT payload FROM events WHERE id=? AND topic='decision.made'",
+                (answer["event_id"],),
+            ).fetchone()
+            if row is None:
+                raise
+            original = json.loads(row["payload"])
+            if original.get("task_id") != payload["task_id"] or not same_input(
+                original.get("decision"), answer["decision"]
+            ):
+                raise
+        remaining = {k: v for k, v in payload.items() if k not in ("context", "decisions")}
+        # The verified originals were indexed at their own event IDs.
+        refs.clear()
+        collect_artifact_refs(remaining, refs)
+
+    # Keep cross-event conflicts outside the legacy-copy exception above.
+    for ref in refs.values():
+        _claim_artifact_size(conn, ref, event["id"])
+
+
 def append_event(
     topic: str,
     actor: str,
@@ -759,6 +990,12 @@ def append_event(
     )
     requested_payload = dict(payload)
     with db() as conn:
+        history = None
+        if topic in ("approval.requested", "approval.rule_applied", "approval.resolved"):
+            # Build the prefix without holding the write lock. After acquiring
+            # it, catch up through any intervening revocation before accepting.
+            history = ApprovalHistory()
+            _advance_approval_history(conn, history)
         # Identity checks and all derived claims must observe the same serialized
         # write transaction as append (including concurrent explicit task IDs).
         conn.execute("BEGIN IMMEDIATE")
@@ -787,13 +1024,6 @@ def append_event(
             correlation_id=correlation_id,
             payload=requested_payload,
             producer=producer,
-        )
-        _check_approval_references(
-            conn,
-            topic=topic,
-            actor=actor,
-            caused_by=caused_by,
-            payload=requested_payload,
         )
         payload = dict(requested_payload)
         origin_claim = None
@@ -929,27 +1159,19 @@ def append_event(
                     "and cannot be retried"
                 )
 
+        # The deadline check and the recorded answer must use the same bus
+        # timestamp, inside the transaction that serializes competing answers.
+        if history is not None:
+            _advance_approval_history(conn, history)
+        timestamp = time.time()
+        _check_approval_references(
+            conn, topic=topic, actor=actor, caused_by=caused_by, payload=payload,
+            timestamp=timestamp, history=history,
+        )
         try:
-            cur = conn.execute(
-                """
-                INSERT INTO events
-                    (ts, topic, actor, schema_version, idempotency_key, caused_by,
-                     correlation_id, producer, payload)
-                VALUES (?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    time.time(),
-                    topic,
-                    actor,
-                    schema_version,
-                    idempotency_key,
-                    caused_by,
-                    resolved_correlation_id,
-                    json.dumps(producer, sort_keys=True, separators=(",", ":"))
-                    if producer is not None
-                    else None,
-                    json.dumps(payload, sort_keys=True, separators=(",", ":")),
-                ),
+            event_id = _insert_event(
+                conn, timestamp, topic, actor, schema_version, idempotency_key,
+                caused_by, resolved_correlation_id, producer, payload,
             )
         except sqlite3.IntegrityError:
             if idempotency_key is None:
@@ -973,11 +1195,11 @@ def append_event(
                 producer=producer,
             )
             return row_to_dict(row)
-        row = conn.execute("SELECT * FROM events WHERE id = ?", (cur.lastrowid,)).fetchone()
+        row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
         if topic == "task.created":
             conn.execute(
                 "INSERT INTO task_identity(task_id,created_event_id) VALUES (?,?)",
-                (payload["task_id"], cur.lastrowid),
+                (payload["task_id"], event_id),
             )
         if origin_claim is not None:
             conn.execute(
@@ -985,7 +1207,7 @@ def append_event(
                 UPDATE external_origin_claims SET event_id = ?
                 WHERE system = ? AND task_ref = ?
                 """,
-                (cur.lastrowid, *origin_claim),
+                (event_id, *origin_claim),
             )
         if supersession_claim is not None:
             conn.execute(
@@ -993,9 +1215,16 @@ def append_event(
                 UPDATE task_supersession_claims SET event_id = ?
                 WHERE task_id = ?
                 """,
-                (cur.lastrowid, supersession_claim),
+                (event_id, supersession_claim),
             )
-    return row_to_dict(row)
+        event = row_to_dict(row)
+        try:
+            _check_embedded_artifacts(conn, event)
+        except ArtifactError as exc:
+            raise EventValidationError(str(exc)) from exc
+        if topic in _MODEL_TERMINALS:
+            _append_model_usage(conn, event, timestamp)
+    return event
 
 
 def fetch_after(
@@ -1111,6 +1340,9 @@ async def publish(req: PublishRequest) -> dict:
             req.correlation_id,
             req.producer,
         )
+    except (ArtifactSizeConflict, StaleApprovalRules) as exc:
+        raise HTTPException(status_code=422, detail=str(exc),
+                            headers={"X-Logplane-Error": exc.code}) from exc
     except EventValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except IdempotencyConflict as exc:

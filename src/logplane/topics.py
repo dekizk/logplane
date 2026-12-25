@@ -60,6 +60,7 @@ APPROVAL_TOPICS = frozenset(
     {
         "approval.requested",
         "approval.resolved",
+        "approval.expired",
         "approval.rule_applied",
         "approval.rules_set",
     }

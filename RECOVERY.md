@@ -22,9 +22,48 @@ logplane storage-audit --config logplane.local.json \
 The audit scans all event payloads, including telemetry, completed tasks, and
 nested custom-event references. It verifies referenced hashes/sizes and reports
 aged, unreferenced files, unclassified files, and missing/corrupt/symlinked data.
-Ambiguous digest-bearing objects or unreadable event JSON stop classification;
-they are not silently treated as unreachable. References must carry `sha256`,
-`size_bytes`, `media_type`, and `kind` (extra wrapper fields are allowed).
+
+### File checksums and stored artifacts
+
+The bus and recovery tools distinguish two kinds of data. The same rules
+apply to existing logs without rewriting them:
+
+- A complete `{sha256, size_bytes, media_type, kind}` object anywhere in a
+  payload is a stored artifact. Extra wrapper fields, including a filename,
+  never hide a reference. Each occurrence is validated; the bytes are copied
+  only once per digest.
+- A lowercase SHA-256 digest describing a file is metadata when the object
+  names a nonempty `file`, `filename`, or `path`, or has both `kind: "file"`
+  and `size_bytes`. It must have no `media_type`; if present, `kind` must be
+  `"file"` and `size_bytes` a nonnegative integer. The file need not exist on
+  this machine. Recovery never opens the named path. It still checks any
+  references nested inside that metadata.
+
+Use `file_sha256` for a checksum without file metadata. In `artifact`,
+`artifacts`, `artifact_ref`, or `artifact_refs`, a digest-bearing entry must
+be a complete reference. Telemetry's `artifacts` array always requires full
+references. Missing or corrupt referenced bytes still prevent a backup.
+
+The bus refuses new ambiguous digest objects before commit. A historical
+bare `{"sha256": "..."}`, malformed reference, conflicting sizes or unreadable
+event JSON stops recovery with the event ID.
+
+**One digest, one size per database.** The first committed artifact reference
+sets its byte count across all topics, workflows and publishers. A later
+reference may change the kind or media type, but not the size. Ordinary file
+checksums do not reserve a size. The bus does not open the artifact store
+on append. Use the storage audit or a verified backup to check that the
+referenced bytes are present and correct.
+
+On first upgrade the bus builds a disposable size index from complete, valid
+references in log order. Normal restarts reuse it. If two valid references
+disagree, startup names both events and rolls back the migration. Preserve the
+database and stores, keep writers stopped, and run the read-only storage audit.
+Inspect a verified backup in a separate directory before resuming; do not
+edit events, remove files or drop the index to bypass a conflict. Older
+writers cannot maintain this index and must not write to the upgraded database.
+Recovery always scans the events independently, including malformed legacy
+metadata skipped during indexing.
 
 **Nothing is deleted.** A file absent from this event prefix may be about to be
 published, or referenced by another database sharing the store. Age alone is
@@ -77,8 +116,9 @@ logplane restore ./backups/checkpoint-001 ./recovered-bus
 
 `./recovered-bus` must not already exist, even as an empty directory. No existing
 config or running HTTP server is needed. Verification occurs before creating the
-destination; copied bytes are checked again. Derived identity/adoption/supersession
-indexes are rebuilt, coordination snapshots discarded, and full replay checked.
+destination; copied bytes are checked again. Restore rebuilds the task,
+adoption, supersession and artifact size indexes, discards coordination
+snapshots and checks full replay.
 Successful output contains `events.db`, referenced `artifacts`, and a restore
 manifest. A restore manifest is not a new backup manifest: use `backup` to
 produce another verified bundle. The original database and bundle are untouched.
@@ -127,6 +167,66 @@ an existing index. Publish through the bus API, not direct SQL, and do not run
 older bus writers against an upgraded database: they cannot maintain this index.
 If older writers were used, stop them, upgrade, and rebuild before resuming.
 See [benchmark measurements and limitations](benchmarks/RESULTS.md).
+
+## Upgrading model usage accounting
+
+Back up the database and stop the workers and coordinator before upgrading.
+Start the new bus **first**, then use the matching coordinator and workers.
+Older buses expect a separate charge publication and cannot make the two
+writes atomic. An older worker's second write is idempotent only when it
+matches the receipt already committed by the new bus.
+
+For example, the v0.15.1 sink sends a null cost for
+`{"reported_cost_usd": 0.05}` or
+`{"cost_usd": null, "estimated_cost_usd": 0.05}`. The new bus has already
+recorded $0.05 from the model event. The conflicting second write with the
+same key returns HTTP 409. The original charge stands exactly once. Verify
+the `workflow.usage_recorded` event for that invocation and upgrade the
+worker; do not submit another charge with a different key.
+
+At startup (including initialization of a restored copy), the bus checks for
+completed or failed workflow model calls left without a compact charge by
+older writers. It appends the missing receipts at the end of the log before
+serving requests. It does not edit old rows, undo assignments or charge an
+already accounted invocation again. Repair and its progress cursor commit
+together. Later starts check only the new suffix. A restored log can therefore
+advance beyond the backup cursor by the number of recovered receipts. Check
+`logplane workflow` before resuming work: recovered charges can prevent
+another assignment under the existing budget.
+
+An existing receipt with a null cost is not a missing receipt. Budget replay
+keeps that original accounting decision even if the current usage summary
+can recover an estimate from the raw telemetry.
+
+### Legacy cost admission review
+
+Older assignments did not record which floating-point sum governed admission.
+For example, a seventh $0.10 reservation under a $0.70 cap could fit on one
+Python version but not another. Replay checks both historical sums, including
+usage within each attempt. When they agree, the decision stands. New
+`decimal_v1` assignments always use exact decimal amounts.
+
+If the sums disagree, replay can preserve a completion tied to the original
+assignment event, task, workflow, worker and process instance. A start or a
+usage receipt alone is not proof of completion. With insufficient or conflicting
+evidence, the PM stops **before** publishing anything from that projection,
+including lease expiries. The hold covers the whole database because worker
+capacity and scheduling order are shared. Workers and approval hooks cannot
+act on provisional assignments.
+
+If you see `ambiguous legacy cost admission`:
+
+1. Keep workers and the PM stopped. Preserve a [verified backup](#create-and-verify-a-complete-bundle).
+2. Use the assignment event ID in the error to inspect `GET /events/{id}`
+   on the bus, then `logplane tail CORRELATION_ID --from-id 0`. Compare
+   assignment IDs, outcomes and external receipts. Derived views also stop
+   on the ambiguity; the raw events remain available.
+3. If you have a more complete verified history, restore it separately and
+   run `logplane doctor` against that bus before resuming. Otherwise review
+   the original deployment and external effects before moving any verified
+   unfinished work to a fresh database. There is no automatic override.
+   Do not edit the log, invent a completion or retry the disputed task
+   just to clear the hold. Clearing the snapshot does not resolve it.
 
 ## Optional local PM replay snapshots
 

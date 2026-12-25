@@ -4,15 +4,22 @@ Submitting, inspecting, and steering work from the CLI: finding work, human deci
 
 ## Connecting to the bus
 
-Every command finds the bus the same way: an explicit `--url` first, then
-`logplane.local.json` in the current directory, then `LOGPLANE_URL`, and
-finally the loopback default. Intervention commands also accept `--config`. If
+The inspection commands (`task`, `workflow`, `doctor` and related views) try
+an explicit `--url` first, then `logplane.local.json` in the current directory,
+then `LOGPLANE_URL`, and finally `http://127.0.0.1:8765`. Intervention commands
+such as `decide` and `cancel` also accept `--config`. If
 the local file and the environment disagree, the CLI stops with both values
 instead of silently connecting to the wrong bus; unset `LOGPLANE_URL` or pass
 `--url` deliberately. `LOGPLANE_TOKEN` and `LOGPLANE_WORKER_LEASE_SECONDS`
 remain environment defaults, with `--token` and `--lease-seconds` available for
 one invocation. Persistent warnings from `logplane doctor` usually mean the
 PM, worker, or bus is not using the same URL.
+
+Local commands such as `up`, `submit`, `demo-worker`, `pause` and `policy`
+read `logplane.local.json` directly. Run them in the directory where you ran
+`logplane init` or pass `--config PATH`. For `adapter run`, the positional
+file describes the adapter and `--local-config PATH` selects the bus.
+An `adapter check` probe needs no bus.
 
 `logplane up` runs the bus and the PM as two child processes from one
 command, writes their logs to `logs/` beside the database (`.logplane/logs/`
@@ -193,11 +200,20 @@ logplane approvals --all --workflow CORRELATION_ID   # include answered and expi
 ```
 
 `REQUEST_EVENT_ID` is the `approval.requested` event shown by `approvals`. A
-request is answered at most once. A request whose attempt has since ended is
-listed as `expired`; answering it reaches nobody.
+request is answered at most once. `approvals --all` shows an unanswered
+request as `expired` when its wait runs out, the gate stops waiting, or its
+attempt ends. A timed-out call can expire while its task is still running.
+An answer records the operator's decision, not proof the tool ran. A live
+poll that returns after the wait expires cannot authorize execution.
 
-Standing rules settle routine calls without you. They belong to one workflow,
-and each change replaces that workflow's whole rule set:
+The wait limits how long a request can go unanswered. For example, if you
+approve one second into a five-second wait, a hook that rechecks the same
+call ten seconds later gets your original answer. The same attempt must
+still own the task, and the call ID, tool and input must match.
+
+Standing rules settle routine calls without you. They belong to one workflow.
+Each change replaces the rule set for **new** calls. It cannot settle a
+pending human request or change an earlier decision:
 
 ```sh
 logplane approval-rules CORRELATION_ID                # show the current rules
@@ -206,6 +222,12 @@ logplane approval-rules CORRELATION_ID \
   --reason "overnight run"
 logplane approval-rules CORRELATION_ID --clear --reason "back to asking"
 ```
+
+The order in the log decides which rules apply. If you replace or clear a
+rule before the gate records its first decision or request, the gate checks
+again under the new rules. A repeated check uses the original decision if
+it was valid when recorded and the same attempt still owns the task. An old
+allow that was already superseded when recorded cannot grant permission.
 
 A rule is `TOOL` or `TOOL:INPUT_PATTERN`, with shell-style wildcards. The input
 is one line: the command for Bash, the path for file tools, the URL for
@@ -232,17 +254,20 @@ What to know before relying on it:
 - **Unanswered means denied.** The gate denies when nobody answers within its
   wait, when the bus is unreachable, or when it cannot read the call. The wait
   is set by the worker (`--approval-wait` on the Claude Code worker).
-- **Expired requests cannot be answered.** `approve` and `deny` refuse a
-  request whose attempt has already ended, and record nothing.
+- **Expired requests cannot be answered.** `approve` and `deny` exit with
+  status 4 and record nothing. Retrying an identical, previously accepted
+  answer still returns the original receipt.
 - **An agent's own name cannot approve.** The bus refuses an approval, or a
   `logplane decide` answer, recorded under the requesting worker's actor, and
   ignores rules that worker set. Actor names are still self-reported
   ([trust model](architecture.md#trust-model)), so this stops an agent from
   approving itself by mistake or through its own client; it does not stop a
   process that deliberately publishes under another name.
-- **Approvals never change ownership.** The PM does not replay approval events.
-  Cancelling, pausing or expiring the attempt still works as usual and ends
-  the wait.
+- **An approval does not transfer to a new worker or attempt.** The gate
+  checks ownership even for an earlier approval or a standing rule. A pause,
+  cancellation, supersession, task deadline or loss of the assignment stops
+  the old attempt from using it. A gap in heartbeats alone is not a recorded
+  lease expiry. The PM does not replay approval events.
 
 [Integrating agents](integration.md#asking-before-a-tool-call) shows how a
 worker asks.
@@ -272,6 +297,13 @@ A retryable `task.attempt_failed` consumes one retry. A permanent attempt
 failure does not spin: the PM immediately reconciles it to terminal
 `task.failed`. Blocking for a human decision does not consume the retry
 budget.
+
+The worker reports `invalid_executor_output` for a malformed artifact
+reference, an artifact size that contradicts an earlier event, or invalid
+UTF-8 in an outcome. Oversized inline results retain `result_too_large`.
+Both are permanent attempt failures: the worker stays available and no
+automatic retry runs. Fix the adapter and [check its output](integration.md#adapter-checks)
+before requesting a manual retry.
 
 Losing a worker is not the task's failure, so a lease expiry has its own
 allowance. Every new `task.created` records
@@ -331,15 +363,28 @@ If the announcements cannot be delivered, or the worker is killed outright
 (`SIGKILL`, a crash, a power cut), nothing is announced and the lease rules
 above apply as before.
 
-Workers and the coordinator notice a dead connection to the bus by its
-silence. The bus sends something on every event stream at least every 15
-seconds, so a stream that has been silent for 30 is reconnected and resumed
-from the last event read. A socket left open across a laptop's sleep is the
-usual cause.
+The bus sends something on every event stream at least every 15 seconds.
+Workers and the coordinator reconnect after 30 seconds of silence and resume
+from the last event read. Opening a connection, writing and acquiring a pool
+slot each retain a 10-second timeout, independent of the stream read timeout.
+
+Once initial replay succeeds, a transient HTTP failure during reconciliation
+does not discard the coordinator's event stream. It continues consuming
+events, then checks for missed writes on the next event or keepalive after
+a delay of 1, 2, 4 and at most 8 seconds. It reads through the current
+log head before planning again: a timed-out write might already be recorded.
+HTTP 408, 429 and 5xx responses are retryable here. Other HTTP refusals
+stop reconciliation for investigation.
+
+After a transient heartbeat failure the worker tries once after at most one
+second, then returns to the usual cadence until a success resets the retry.
+At the defaults, one 10-second connection timeout puts the next attempt
+around 16 seconds after the previous heartbeat, inside the 20-second lease.
+This does not extend the lease or guarantee that the next write will arrive.
 
 The coordinator also avoids expiring leases it cannot judge. Old heartbeats
 mean it was not watching, not that workers died, in three cases: when it
-starts, when its event stream reconnects after any break, and when it has not
+starts, when its stream reconnects or a reconciliation outage ends, and when it has not
 looked at the log for longer than a lease (a suspended laptop). It then waits
 one lease period for workers to be heard from before expiring any lease for
 silence alone; a worker whose process was replaced is still expired at once.
@@ -377,9 +422,13 @@ Repeated failures do not extend it. A successful heartbeat or lifecycle write
 clears it; an idle event stream alone does not start it. Detection starts
 when a write reports failure, not at the instant the network goes down.
 A write the bus *refuses* (a 4xx answer, such as a bad token) is not an
-outage and does not use the timer: the worker stops at once, whether the
-refused write was a heartbeat or a lifecycle event, and with or without a
-timeout set.
+outage and does not use the timer. The worker stops at once except for one
+specific refusal: HTTP 422 with `X-Logplane-Error: artifact_size_conflict`
+on `task.completed`. Only the bus can check an output against earlier
+events. In that case the worker reports a permanent attempt failure if it
+still owns the task. An unmarked 422 or a refused failure report still
+stops the worker.
+
 The timeout must be at least twice the worker's heartbeat interval (10
 seconds with the default 5-second heartbeat); a shorter value is refused at
 start-up, because the timer would run out before a retry was even sent. That
@@ -410,7 +459,7 @@ why they stopped in their exit status:
 | --- | --- |
 | 0 | it was asked to: Ctrl-C, or a replacement instance with the same name registered |
 | 75 | it could not reach the bus: the disconnect timeout ran out, or it could not read the log to check an incoming assignment |
-| 1 | of another failure: the bus refused a heartbeat or lifecycle write (a 4xx answer), an assignment could not be resolved safely, or an executor ignored cancellation after an [attempt timeout](#cancellation-and-deadlines) |
+| 1 | of another failure: the bus refused a heartbeat or lifecycle write (except the artifact conflict above), an assignment could not be resolved safely, or an executor or its hook [ignored cancellation](#cancellation-and-deadlines) |
 
 The second cause of 75 does not wait for the timeout and applies whether or
 not one is set: a worker that cannot verify an incoming assignment stops at
@@ -490,15 +539,30 @@ event timestamp is at or after the persisted deadline are likewise ignored by
 the PM projection. Executor timeouts and worker lease expiry remain separate
 retryable attempt failures—they are not task deadlines.
 
-The runtime arms a local timer from the persisted assignment deadline, and also
-follows cancellation, pause, workflow-pause, and supersession control events.
-It terminates
-subprocess adapters, invokes cooperative `cancel(assignment_id)` on in-process
-adapters that provide it, and suppresses late lifecycle output. This stops
-local execution at the cutoff even if PM reconciliation is temporarily down;
-the PM remains responsible for recording the authoritative terminal event.
-Python threads cannot be force-killed, so side effects must still be
-idempotent.
+The runtime enforces the assignment deadline locally and follows cancellation,
+pause, supersession and lease-expiry events. `task.started` records that the
+worker took the attempt, not proof that the adapter ran. After startup logging,
+the worker rechecks ownership, shutdown and the deadline immediately before
+handing the assignment to `execute()`. If a stop or revocation wins that race,
+the worker skips the call without invoking the adapter's cancel hook.
+
+After handoff, cancellation is cooperative. The worker suppresses late output
+and asks the adapter to cancel. If preparation itself is stuck when ownership
+is revoked, the same grace period protects the occupied slot. The PM remains
+responsible for recording the task's outcome.
+
+The worker gives both `execute()` and `cancel(assignment_id)` 10 seconds to
+return, even without an attempt timeout. If both return, the worker continues.
+If either gets stuck, the worker stops accepting work and retires with status
+1. It protects other running assignments with heartbeats during their bounded
+shutdown, then reports `agent.stopped` with `requested: false`. The revoked
+attempt gets no additional failure or retry charge. Other assignments held
+by the failed worker, including queued ones, follow the usual
+[lost-worker allowance](#bounded-retries-and-terminal-failure).
+
+Retiring the worker releases its lease, not the Python thread. A stuck
+in-process call can outlive the handoff and prevent process exit. Use a
+supervisor that can terminate the process and keep external effects idempotent.
 
 **Limiting one attempt.** A deadline bounds the whole task, and a worker's
 heartbeat says only that the worker process is alive, not that the agent is
@@ -558,6 +622,12 @@ request is queued: the PM records the ownership fence first, then immediately
 acknowledges the resume. The PM consumes its own effects through the same
 ordered event cursor as every other command, so live state and fresh replay
 cannot observe those events in different orders.
+
+If a task pause arrives while the PM is publishing `decision.needed`,
+`task.failed`, or `task.dependency_failed`, the log can contain a stale event
+followed by an accepted one after resume. Both refer to the same original
+cause. For `decide` or `retry`, use the event ID shown by `logplane task`,
+not the first matching entry in the raw log.
 
 ```sh
 logplane pause task 12 --reason "hold during maintenance"
@@ -832,6 +902,48 @@ the reservation with actual usage; if usage is absent, the reservation remains
 as the conservative charge. Actual usage above a reservation is authoritative
 and may block subsequent assignments. A later policy change is a new event,
 not an edit, and only governs later admission decisions.
+
+The bus records a compact charge in the same transaction as each terminal
+model event for the task. Token usage comes from `total_tokens` or the sum
+of both input and output counts.
+
+Workflow and per-model summaries add integer token counts without converting
+them to floats. Consumers that need exact counts above `2^53` should parse
+JSON integers with arbitrary precision. If a sum exceeds Python's configured
+decimal digit limit, the CLI displays `token count exceeds display range`
+in place of that count. JSON shows the largest integer that fits the limit
+and sets the corresponding
+`<field>_overflow` flag, for example `total_tokens_overflow` in telemetry,
+`tokens_overflow` in accounting, or `used_overflow` in a budget block.
+The coordinator still compares the exact integer charge with the budget.
+
+Each `duration_ms` must be nonnegative and fit in a finite float. The
+`telemetry.usage.duration_ms` total sums distinct terminal model invocations.
+If the sum exceeds the largest finite float, JSON reports that display limit
+and sets `duration_ms_overflow` to true instead of emitting `Infinity`. This
+duration is not the workflow's elapsed wall-clock time.
+
+For USD, the bus and usage summaries check `cost_usd`, `reported_cost_usd`,
+then `estimated_cost_usd`, skipping missing and `null` fields. The first
+non-null value wins, including zero. If it is not a finite, nonnegative
+number, the cost is unreported; a lower-priority estimate cannot replace it.
+For example, `{"cost_usd": null, "estimated_cost_usd": 0.05}` counts as
+$0.05, while `{"cost_usd": 0, "estimated_cost_usd": 0.05}` counts as $0.
+
+Charges and reservations use the decimal spelling of
+each decoded JSON number, with no tolerance or intermediate rounding: three
+$0.10 reservations fit a $0.30 limit. Display precision is not the admission
+precision. No charge can be recovered for a model call that was never reported.
+
+If a cost total exceeds the largest finite float, the CLI shows
+`cost exceeds display range`. In JSON, the numeric `cost_usd` field is then
+capped at `1.7976931348623157e+308` and `cost_usd_overflow` is true. This
+applies independently to the workflow budget, telemetry totals and each
+model. A budget block uses the corresponding `used` and `used_overflow`
+fields. An absent overflow flag means false. A flagged number is a lower
+bound, not the exact total. The original receipts and exact comparisons
+are unchanged: a finite cost cap still blocks new work in that workflow,
+without preventing unrelated workflows from running.
 
 Use `--unbounded-tokens --reserve-tokens-per-assignment 0` or
 `--unbounded-cost --reserve-cost-per-assignment 0` to remove a budget

@@ -54,7 +54,7 @@ Every version should preserve these constraints:
 10. **Evidence-driven scope.** Real integrations and failure trials should
     determine which orchestration features are built next.
 
-## Current implementation — v0.15.1
+## Current implementation — v0.16.0
 
 The project already provides the core mechanics needed for a local event-driven
 agent control plane:
@@ -108,6 +108,240 @@ effect receivers, budget wording, and release validation.
 Evidence is recorded in the CLI, HTTP, and Hermes example trial notes; the
 Hermes notes also record credential-free coordination trials.
 
+## v0.16.0 — reliability hardening (release candidate)
+
+**Not yet published.** The [candidate](RELEASE_NOTES.md#v0160) at
+[`31ccc01`](https://github.com/dekizk/logplane/commit/31ccc0157e73ab5df5b71684047ec8d0fb0b235e)
+passed local release checks, targeted recovery trials, all seven
+[GitHub CI jobs](https://github.com/dekizk/logplane/actions/runs/51344576665)
+and the [December 23 soak](benchmarks/PLANNING_RESULTS.md#v0160-candidate-soak-2026-12-23).
+Review the pull request and its checks before merging. Repeat the candidate
+checks if the release code changes.
+The Copycheck pilot and overnight run follow the v0.16.0 release.
+
+### First pass — implemented, not release sign-off
+
+- [x] Recover a decision request, terminal failure, or dependency failure when
+  a task pause wins the race with publication. Verify repeated pauses, replay,
+  snapshot restart, and duplicate delivery.
+- [x] Preserve a settled tool approval or denial when standing rules change.
+- [x] Enforce approval timeouts and cancellation, including what the CLI lists
+  as pending.
+- [x] Stop offering capacity held by a cancelled executor that has not exited.
+- [x] Prevent interruptions between model telemetry and usage accounting from
+  silently omitting charges.
+- [x] Use exact monetary arithmetic for new budget decisions.
+- [x] Distinguish ordinary file checksums from artifact references without
+  losing referenced files during backup or restore.
+- [x] Verify the integration guide against the installed package and update
+  outdated compatibility guidance.
+
+Local evidence at `21bcb48`: 767 tests passed, with one existing dependency
+warning. The same development wheel built from the source
+distribution passed the [installed-package checks](COMPATIBILITY.md#running-the-release-checks)
+on macOS with CPython 3.13 and 3.14, and with CPython 3.11 at the direct
+dependency minimums. The [Python walkthrough](docs/integration.md#run-a-python-worker)
+returned `4 words` in each environment. The Python, CLI and HTTP examples
+from the archive also completed one task each against the installed wheel.
+These credential-free checks used the branch before the version bump;
+repeat them on the release build. They do not replace the newcomer or
+real-agent trials.
+
+### Combined review — corrections before the candidate
+
+Add a failing regression for each case, then verify the fix on the combined branch.
+
+- [x] **Fence every approval by current ownership.** Before returning an
+  allow from a rule, a human or a repeated check, verify the exact assignment
+  and worker instance still own the task. Cover lease loss, reassignment,
+  supersession, deadlines, completion, cancellation and pause.
+- [x] **Preserve timely human answers on re-entry.** `wait_seconds` limits an
+  unanswered request, not the lifetime of a settled decision. With a five-second
+  wait, answer at +1s and recheck at +10s. For the same active attempt, call ID,
+  tool and input, return the original allow or deny and event ID without a new
+  expiry. Still deny a late live poll, an expired request or changed input.
+- [x] **Protect legacy budget replay across Python versions.** Reproduce the
+  seven $0.10 completions under a $0.70 cap written on Python 3.11 and read on
+  3.13. Preserve the historical admission decision or stop for explicit review
+  if ambiguous. Never automatically reassign completed work.
+- [x] **Keep invalid results local to the task.** A rejected artifact shape
+  should produce one permanent attempt failure, not a worker shutdown and
+  repeated execution on replacement workers. Check with zero retries.
+- [x] **Handle null cost fields.** Check `cost_usd`, `reported_cost_usd`, then
+  `estimated_cost_usd`. Skip missing or null fields, preserve zero and treat an
+  invalid non-null value as unreported rather than falling through. Verify
+  receipts, summaries and admission with a null primary and a $0.05 estimate.
+  Clarify the [upgrade guidance](RECOVERY.md#upgrading-model-usage-accounting):
+  a v0.15.1 sink can retry a differing receipt for reported-only cost and get
+  HTTP 409; the original charge must remain recorded exactly once.
+- [x] **Reject conflicting sizes across events.** A second size for an
+  existing artifact digest must not enter history and break backup. Verify
+  rollback, concurrent writes and restore; matching references still deduplicate.
+
+Local approval check: ten seconds after a request with a five-second wait,
+a fresh hook process returned the original human answer. After reassignment,
+the old hook was denied and only the new attempt could use a standing allow
+rule. The isolated bus recorded one request, one human answer and no expiry.
+This exercised the CLI and hook, not a live model.
+
+Local [legacy budget replay](RECOVERY.md#legacy-cost-admission-review) check:
+v0.15.1 on Python 3.11 wrote seven $0.10 completions under $0.70; Python
+3.13 replayed them. In reverse, 3.13 wrote sixteen under $1.60 and 3.11
+replayed them. Both retained all completions and charges, with no new
+assignments or edits to history. Snapshot reload and backup/restore agreed.
+With the seventh completion withheld in a separate local trial, both PM
+startup modes stopped at assignment #40 with 43 events unchanged. Delivering
+the original completion as #44 restored the completed state on attempt one.
+
+Local invalid-result check: at `be37854`, a nested bare SHA-256 digest caused
+HTTP 422 and the worker exited without reporting an outcome. With the fix,
+one single-slot Python worker ran four zero-retry tasks. A malformed artifact
+and invalid UTF-8 each produced one permanent `invalid_executor_output`
+failure. The valid task after each completed on the same instance. No lease
+expired and no rejected result entered the log. A subprocess adapter and a
+mock HTTP adapter also failed the malformed result once with five retries
+available. In a follow-up HTTP encoding check, invalid text in each of the
+four outcome types produced a single permanent failure. The adapter probe
+rejected all four before publication.
+
+Local null-cost check: a $0.05 estimate with a null primary blocked a $0.04
+reservation under a $0.08 cap and allowed $0.10 under a $0.15 cap. With the
+v0.15.1 sink, four calls delivered twice left four receipts totaling $0.20
+after restart, including two conflicting second writes per delivery round.
+On upgrade, startup recovered a missing receipt once and preserved an
+existing null receipt unchanged.
+With a local Hermes stand-in, the smoke-test display and receipt also
+agreed on a reported $0.05, a reported zero, a fallback $0.15 estimate,
+and an unreported cost for malformed text.
+
+Local [artifact size check](RECOVERY.md#file-checksums-and-stored-artifacts):
+in 100 six-writer races, all 300 matching writes committed and 300 conflicting
+writes rolled back. Process exits during append and index creation left no
+partial claims. A valid v0.15.1 log upgraded and restored unchanged; an
+already conflicting one stopped with both event IDs. Over HTTP, a single
+stand-in worker failed one conflicting result, completed the next task and
+lost no leases. The verified backup and restore contained one artifact.
+
+### Final review of `019743b` — before freezing a candidate
+
+- [x] **Approval-rule race.** Check the effective workflow rules at the first
+  committed claim. Test replacement, clearing, duplicate hooks and replay
+  without changing decisions that were valid when recorded.
+- [x] **Cancellation-to-execution race.** Recheck ownership at the executor
+  handoff. A pause, cancellation, supersession, deadline or shutdown during
+  the pre-execution log callback must prevent the call from starting.
+- [x] **Aggregate cost overflow.** Two finite USD amounts of `1e308` must not
+  crash planning, replay or JSON reporting. Keep budget comparisons exact
+  and block work that exceeds the limit.
+
+Local approval check: replacing allow with deny before the first write
+recorded only the deny. Across 50 repetitions of the two-hook race, both
+hooks followed the same receipt. Clearing rules, an expired retry window,
+replay of old decisions and the stand-in Claude hook trial also passed.
+
+Local handoff check: 100 repetitions of nine stop, revocation and deadline
+cases produced no calls to a revoked executor. In a separate SQLite trial,
+cancellation left the worker free for the next task, and pause/resume ran
+only the replacement attempt. Fresh replay agreed in both cases.
+
+Local [cost overflow check](docs/operations.md#agent-limits-and-workflow-budgets):
+a stand-in reported two `1e308` charges and one cent. The capped workflow
+stayed blocked while an independent workflow completed work before restart,
+after cold replay and after snapshot restart. CLI JSON remained finite, and
+backup/restore preserved the exact total including the cent. Late charges
+also fenced a stale delivery without reusing its attempt ID.
+Two overflow histories written on Python 3.11 (v0.15.1 and `6b62195`)
+replayed on 3.13 with identical scheduling decisions and no event changes.
+
+### Combined review of `b79df6b` — before freezing a candidate
+
+Local checks: 844 tests passed with one Starlette deprecation warning.
+Ruff and the configured mypy checks passed. The same development wheel
+built from the source distribution passed installed-package checks on
+macOS with CPython 3.11 (direct dependency minimums), 3.13 and 3.14.
+The Python walkthrough returned `4 words` in all three environments.
+That development build still reported 0.15.1; repeat the checks on the versioned build.
+
+The [December 19–20 development soak](benchmarks/PLANNING_RESULTS.md#hardening-branch-overnight-soak-2026-12-19-to-2026-12-20)
+passed all five checks on `019743b`. It predates the three fixes above and
+does not count as the candidate soak.
+
+- [x] **Unexpected executor exits.** Handle `SystemExit` and exceptions
+  whose `__str__` raises using the existing executor failure policy. Preserve
+  cancellation and timeout precedence. If an unexpected error interrupts a
+  lifecycle write, retire the worker without guessing whether it committed.
+- [x] **Non-monetary telemetry totals.** Keep integer token counts exact
+  across invocations and models. Flag sums beyond the decimal digit limit
+  or finite duration range in [operator views](docs/operations.md#agent-limits-and-workflow-budgets)
+  without changing the charge used for admission.
+
+Both cases also reproduced on the branch base, `a384661`.
+
+Local HTTP trial: one single-slot Python worker ran six stand-in tasks once
+each. The two unexpected exits each produced one `executor_exception`. A
+cancelled attempt reported no late failure and a timed-out attempt reported
+only `attempt_timeout`. Both healthy tasks completed without a worker restart
+or lease expiry. Replay agreed. In separate SQLite trials a replacement
+worker recovered interrupted writes; neither a committed completion nor a
+committed failure caused a second execution.
+
+After the worker fix, 849 tests passed on CPython 3.13 with one existing
+Starlette deprecation warning. The 111 worker, integration, timeout, release
+and disconnect tests also passed on CPython 3.11 and 3.14. Ruff and the
+configured mypy checks passed.
+
+Local HTTP telemetry trial: a stand-in reported two model calls and retried
+one report. The CLI and coordinator agreed on two receipts, a 351-digit
+token total and $0.02. Two `1e308` ms durations produced a flagged finite
+total. A single out-of-range duration received HTTP 422. The workflow at
+its token limit could not reserve another token, while an independent task
+completed. Cold replay and snapshot restart agreed with the live log.
+
+After the reporting fix, 854 tests passed on CPython 3.13 with the same
+Starlette warning. All 70 focused tests passed on CPython 3.11, 3.13 and
+3.14. Ruff and the configured mypy checks passed. These are development
+checks, not sign-off on a versioned release build.
+
+### Before publishing v0.16.0 — overnight reliability soak
+
+- [x] Update version metadata and release notes and freeze the candidate commit.
+- [x] Run the [release checks](COMPATIBILITY.md#running-the-release-checks)
+  against `31ccc01`: 865 tests passed, none skipped, one existing Starlette
+  warning. Ruff, mypy and isolated wheel checks passed on macOS. Wheel
+  installations covered CPython 3.11 with direct dependency minimums and
+  CPython 3.13 and 3.14.
+- [x] Verify [GitHub CI on `31ccc01`](https://github.com/dekizk/logplane/actions/runs/51344576665).
+  Ruff and mypy passed. Each of the six environments passed all 865 tests,
+  built the source distribution and wheel, and verified a fresh install
+  with a live CLI workflow. Ubuntu covered Python 3.10 (minimum and latest
+  dependencies), 3.13 and 3.14. macOS covered 3.13 and 3.14. The macOS 3.13
+  job passed on the third attempt after two runner allocation failures.
+- [x] Run separate interruption, approval, budget, replay and backup/restore
+  trials. A missed heartbeat recovered within the lease. Deliberate lease
+  loss cancelled the old attempt, and the same worker completed its retry.
+  Cold and snapshot replay agreed after restoring the 1,022-task rehearsal.
+- [x] Run the [eight-hour stand-in soak](docs/testing.md#one-off-trials).
+  After the December 22 failure, the December 23 rerun on the same build
+  passed all five checks: 1,022 tasks completed once each, correct dependencies
+  and totals, no expiry, failure or block. No paid model calls.
+- [x] Record the [command, environment and results against the v0.15.1 baseline](benchmarks/PLANNING_RESULTS.md#v0160-candidate-soak-2026-12-23).
+- [ ] Review the pull request checks and approve the release before merging
+  and tagging. A version tag triggers the [publication workflow](.github/workflows/publish.yml).
+
+### After v0.16.0 — Copycheck pilot and overnight run
+
+- [ ] Rehearse the separate Copycheck workflow against the released package.
+  Confirm model IDs, allowed actions and spending approval before live work.
+- [ ] Run the short pilot: Hermes proposes the scanner and Claude Code the HTML
+  renderer in parallel. The current launcher allows 15 minutes, not a full
+  night. Review the proposals before running tests or integrating them.
+- [ ] Prepare and separately approve the overnight workload, duration, budget
+  and stop conditions. Add independent validation with Codex; keep any Inkling
+  image comparison optional and separate from byte-for-byte verification.
+- [ ] Run the mixed-agent workflow and record fixture results, handoffs,
+  recovery, approvals, duplicate effects, actual reported usage and any gaps.
+  Use that evidence for the [remaining v1.0 gates](#remaining-v10-gates).
+
 ## Completed release step — v0.8
 
 - [x] install the repository into a clean disposable environment and verify
@@ -159,24 +393,9 @@ not merely repeat its status.
 
 ### Installation and first-run experience
 
-v0.8 establishes an editable-install console command for operator visibility.
-The fuller published-package path remains the target:
-
-```text
-pip install logplane
-logplane init
-logplane doctor
-logplane serve
-```
-
-At v0.8, publishing to PyPI plus the `init` and `serve` convenience commands
-remained v0.9 onboarding work. v0.9 now implements and package-tests those
-commands; publishing the reviewed release to PyPI remains a release action.
-Before v0.9, a checkout used `python -m pip install -e .`,
-`python -m uvicorn bus:app`, `python -m pm_agent`, and `python -m worker`.
-Configuration, errors, and the read-only command surface are designed together
-so a user need not understand SQLite, SSE, reducer internals, or four identity
-fields before completing the first example.
+v0.8 introduced the editable-install console command. v0.9 added local
+onboarding and v0.13 brought the renamed package to PyPI. See the
+[current installation guide](README.md#install) for the supported commands.
 
 ### v0.8 acceptance criteria
 
@@ -775,17 +994,16 @@ decision and remaining v1.0 gates below are not implied complete.
   do not imply coverage of older or untested intervening releases.
 - [x] Verify distribution contents, run regressions and recheck this list.
 
-GitHub source installations remain the trial path. PyPI publication and the
-v1.0 release itself are not authorized or implied by these decisions.
+This checkpoint used source installations and preceded the v0.13 PyPI
+release. The license and upgrade decisions did not declare v1.0 ready.
 
 Locally rechecked: 324 tests passed (one existing dependency warning). The
 source archive contains LICENSE and CONTRIBUTORS.md; the installed wheel
 declares MIT, lists deki as author, and includes a byte-identical copyright/
 license notice. Its upgrade and live operator checks also passed. Evidence:
 `outputs/agent-bus-trials/readiness-mit-license` in the Codex task workspace.
-Build tooling now requires setuptools 77.0.3+ for standard license metadata;
-runtime requirements and the version are unchanged. These local changes await
-review/commit and remote CI; no release tag or package publication was changed.
+That change required setuptools 77.0.3+ for standard license metadata without
+changing runtime requirements.
 
 ### Remaining v1.0 gates
 
@@ -794,8 +1012,8 @@ review/commit and remote CI; no release tag or package publication was changed.
   add fixtures before promising any further direct-upgrade source versions.
 - [ ] Record an unaided newcomer install/connect/inspect/intervene trial.
 - [ ] Verify another genuine agent integration through the public contract.
-- [ ] Gather longer genuine-agent evidence with an agreed workload, authority,
-  duration, and spend cap; keep missing usage and external effects explicit.
+- [ ] Review the [Copycheck pilot and overnight run](#after-v0160--copycheck-pilot-and-overnight-run)
+  for sustained real-agent evidence, including missing usage and external effects.
 - [ ] Recheck the release requirements below before promoting to v1.0.
 
 ## v1.0 — stable local agent control plane

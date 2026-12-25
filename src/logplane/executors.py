@@ -15,6 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, Union
 
+from logplane.artifacts import collect_artifact_refs
 from logplane.executor_protocol import (
     LEGACY_PROTOCOL_VERSION,
     assignment_message,
@@ -506,6 +507,35 @@ def ensure_outcome(value: object) -> Outcome:
             "or PermanentFailure"
         )
     return value
+
+
+def outcome_to_dict(outcome: Outcome) -> dict[str, Any]:
+    """Prepare the same validated JSON fields for adapter probes and workers."""
+    payload: dict[str, Any]
+    if isinstance(outcome, Completed):
+        result = mutable_json(outcome.result)
+        collect_artifact_refs(result, {})
+        payload = {"status": "completed", "summary": outcome.summary, "result": result}
+    elif isinstance(outcome, Blocked):
+        payload = {"status": "blocked", "reason": outcome.reason}
+    elif isinstance(outcome, (RetryableFailure, PermanentFailure)):
+        payload = {
+            "status": "retryable_failure" if isinstance(outcome, RetryableFailure) else "permanent_failure",
+            "code": outcome.code,
+            "reason": outcome.reason,
+        }
+        if isinstance(outcome, RetryableFailure) and outcome.retry_after_seconds is not None:
+            payload["retry_after_seconds"] = outcome.retry_after_seconds
+    else:
+        raise TypeError("unsupported outcome")
+
+    # An ASCII-escaped JSON string can hide lone surrogates that the HTTP
+    # client would reject before it even sent the lifecycle event.
+    try:
+        json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("executor outcome must be valid UTF-8") from exc
+    return payload
 
 
 def outcome_from_dict(value: object) -> Outcome:

@@ -762,6 +762,63 @@ class BusApiTests(unittest.TestCase):
         self.assertEqual(created.json(), fetched.json())
         self.assertEqual(404, self.client.get("/events/999").status_code)
 
+    def test_oversized_numbers_are_validation_errors_and_do_not_advance_the_log(self):
+        policy = {"source": "operator", "reason": "test", "max_total_cost_usd": 2,
+                  "reserve_cost_usd_per_assignment": 1}
+        attempt = {"task_id": 1, "assignment_id": "task:1:attempt:1", "worker_instance_id": "alice-1"}
+        cases = (
+            ("task.created", "deadline_at", {"title": "test"}),
+            ("task.created", "not_before", {"title": "test"}),
+            ("workflow.policy_set", "max_total_cost_usd", policy),
+            ("workflow.policy_set", "reserve_cost_usd_per_assignment", policy),
+            ("workflow.policy_set", "max_wall_clock_seconds", policy),
+            ("approval.requested", "wait_seconds", {
+                **attempt, "approval_id": "call-1", "tool_name": "Read", "summary": "test",
+                "input_digest": "a" * 64,
+            }),
+            ("task.attempt_failed", "retry_after_seconds", {
+                **attempt, "failure_code": "busy", "reason": "try later", "retryable": True,
+            }),
+        )
+        for topic, field, payload in cases:
+            with self.subTest(topic=topic, field=field):
+                response = self.client.post("/events", json={
+                    "topic": topic, "actor": "alice", "correlation_id": "test",
+                    "caused_by": 1 if topic == "approval.requested" else None,
+                    "payload": {**payload, field: 10**400},
+                })
+                self.assertEqual(422, response.status_code)
+                self.assertIn(f"payload.{field}", response.json()["detail"])
+        self.assertEqual(0, self.client.get("/health").json()["last_event_id"])
+
+    def test_ambiguous_digest_is_rejected_before_it_can_break_recovery(self):
+        event = {"topic": "custom.inventory", "actor": "worker", "payload": {"sha256": "a" * 64},
+                 "idempotency_key": "export:one"}
+        response = self.client.post("/events", json=event)
+        self.assertEqual(422, response.status_code)
+        self.assertIn("file_sha256", response.json()["detail"])
+        self.assertEqual(0, self.client.get("/health").json()["last_event_id"])
+        event["payload"]["file"] = "notes.txt"
+        accepted = self.client.post("/events", json=event)
+        self.assertEqual(200, accepted.status_code)
+        self.assertEqual(1, accepted.json()["id"])
+        self.assertEqual(accepted.json(), self.client.post("/events", json=event).json())
+
+    def test_cross_event_artifact_size_refusal_has_a_machine_readable_code(self):
+        ref = {"sha256": "a" * 64, "size_bytes": 14, "kind": "result", "media_type": "text/plain"}
+        original = self.client.post("/events", json={
+            "topic": "custom.reference", "actor": "source", "payload": {"artifact": ref},
+        })
+        self.assertEqual(200, original.status_code)
+        response = self.client.post("/events", json={
+            "topic": "custom.reference", "actor": "other",
+            "payload": {"artifact": {**ref, "size_bytes": 15}},
+        })
+        self.assertEqual(422, response.status_code)
+        self.assertEqual("artifact_size_conflict", response.headers.get("X-Logplane-Error"))
+        self.assertIn("event #1", response.json()["detail"])
+        self.assertEqual([original.json()], self.client.get("/events").json())
+
     def test_query_validation_still_translates_errors_to_http_422(self):
         for route in ("/events", "/events/stream"):
             with self.subTest(route=route):

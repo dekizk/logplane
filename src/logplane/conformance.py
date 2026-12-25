@@ -8,13 +8,11 @@ from typing import Optional
 from logplane.executor_protocol import CURRENT_PROTOCOL_VERSION, outcome_message, parse_outcome_message
 from logplane.executors import (
     AssignmentContext,
-    Blocked,
     Completed,
     OUTCOME_TYPES,
-    PermanentFailure,
-    RetryableFailure,
     json_size,
     outcome_from_dict,
+    outcome_to_dict,
 )
 from logplane.limits import MAX_INLINE_RESULT_BYTES
 
@@ -107,7 +105,7 @@ def check_executor(executor, *, close: bool = True) -> ConformanceReport:
             )
         )
         if isinstance(outcome, OUTCOME_TYPES):
-            payload = _outcome_payload(outcome)
+            payload = outcome_to_dict(outcome)
             decoded = outcome_from_dict(
                 parse_outcome_message(
                     outcome_message(payload, CURRENT_PROTOCOL_VERSION),
@@ -130,13 +128,14 @@ def check_executor(executor, *, close: bool = True) -> ConformanceReport:
                 )
             )
     except Exception as exc:
-        checks.append(
-            ConformanceCheck(
-                "probe execution",
-                False,
-                f"probe raised {exc.__class__.__name__}: {exc}",
-            )
-        )
+        if isinstance(outcome, OUTCOME_TYPES):
+            checks.append(ConformanceCheck(
+                "outcome validation", False, f"invalid {type(outcome).__name__}: {exc}",
+            ))
+        else:
+            checks.append(ConformanceCheck(
+                "probe execution", False, f"probe raised {exc.__class__.__name__}: {exc}",
+            ))
     finally:
         if close:
             close_hook = getattr(executor, "close", None)
@@ -177,32 +176,3 @@ def check_executor(executor, *, close: bool = True) -> ConformanceReport:
         tuple(checks),
         outcome.__class__.__name__ if isinstance(outcome, OUTCOME_TYPES) else None,
     )
-
-
-def _outcome_payload(outcome) -> dict:
-    if isinstance(outcome, Completed):
-        return {
-            "status": "completed",
-            "summary": outcome.summary,
-            "result": dict(outcome.result),
-        }
-    if isinstance(outcome, Blocked):
-        return {"status": "blocked", "reason": outcome.reason}
-    if isinstance(outcome, RetryableFailure):
-        return {
-            "status": "retryable_failure",
-            "code": outcome.code,
-            "reason": outcome.reason,
-            **(
-                {"retry_after_seconds": outcome.retry_after_seconds}
-                if outcome.retry_after_seconds is not None
-                else {}
-            ),
-        }
-    if isinstance(outcome, PermanentFailure):
-        return {
-            "status": "permanent_failure",
-            "code": outcome.code,
-            "reason": outcome.reason,
-        }
-    raise TypeError("unsupported outcome")

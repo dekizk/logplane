@@ -6,7 +6,7 @@ validation order and error messages stable when changing these contracts.
 """
 
 import json
-import math
+from sys import float_info
 from typing import Callable, NamedTuple, Optional, TypeGuard
 
 from logplane.limits import (
@@ -23,7 +23,7 @@ from logplane.limits import (
     MAX_RETRY_AFTER_SECONDS,
     MAX_TASK_DEPENDENCIES,
 )
-from logplane.scheduling import DEFAULT_TASK_PRIORITY, validate_task_priority
+from logplane.scheduling import COST_ARITHMETIC, DEFAULT_TASK_PRIORITY, validate_task_priority
 from logplane.topics import KNOWN_TOPICS, TELEMETRY_TOPICS
 
 CURRENT_SCHEMA_VERSION = 2
@@ -35,6 +35,22 @@ class EventValidationError(ValueError):
     """A known event does not satisfy its versioned contract."""
 
 
+class ArtifactSizeConflict(EventValidationError):
+    """An otherwise valid reference contradicts another event in this log."""
+
+    code = "artifact_size_conflict"
+
+
+class StaleApprovalRules(EventValidationError):
+    """The workflow rules changed before a new call could be recorded."""
+
+    code = "stale_approval_rules"
+
+
+class IdempotencyConflict(ValueError):
+    """An idempotency key was reused for a different logical request."""
+
+
 def _is_positive_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
@@ -43,22 +59,18 @@ def _is_nonnegative_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _is_nonnegative_number(value: object) -> TypeGuard[int | float]:
+    # Comparing directly avoids math.isfinite's implicit float conversion,
+    # which raises OverflowError for a sufficiently large JSON integer.
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and 0 <= value <= float_info.max
+    )
+
+
 def _is_positive_number(value: object) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value > 0
-    )
-
-
-def _is_nonnegative_number(value: object) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value >= 0
-    )
+    return _is_nonnegative_number(value) and value > 0
 
 
 def _require_string(payload: dict, field: str) -> None:
@@ -450,13 +462,7 @@ def _validate_telemetry(payload: dict, topic: str) -> None:
 
     if topic.endswith(".started"):
         return
-    duration_ms = payload.get("duration_ms")
-    if (
-        not isinstance(duration_ms, (int, float))
-        or isinstance(duration_ms, bool)
-        or not math.isfinite(duration_ms)
-        or duration_ms < 0
-    ):
+    if not _is_nonnegative_number(payload.get("duration_ms")):
         raise EventValidationError("payload.duration_ms must be a non-negative number")
     if topic.endswith(".completed"):
         if is_model:
@@ -820,6 +826,12 @@ def _task_assigned(event: _Event) -> None:
     _optional_positive_int_field(payload, "workflow_policy_event_id")
     _optional_positive_int_field(payload, "agent_policy_event_id")
     _validate_budget_reservation(payload.get("budget_reservation"))
+    if "cost_arithmetic" in payload and (
+        payload["cost_arithmetic"] != COST_ARITHMETIC or payload.get("budget_reservation") is None
+    ):
+        raise EventValidationError(
+            f"payload.cost_arithmetic must be {COST_ARITHMETIC} with a budget reservation"
+        )
     _validate_fairness(payload.get("fairness"))
     _validate_capabilities(payload)
     _validate_json_object(payload, "context", max_bytes=MAX_INLINE_CONTEXT_BYTES)
@@ -1038,9 +1050,13 @@ def _approval_call(event: _Event) -> None:
 
 
 def _approval_requested(event: _Event) -> None:
-    if set(event.payload) != _APPROVAL_CALL_FIELDS:
+    if set(event.payload) - {"wait_seconds", "rules_event_id"} != _APPROVAL_CALL_FIELDS:
         raise EventValidationError("approval.requested has an invalid payload shape")
     _approval_call(event)
+    if event.payload.get("rules_event_id") is not None:
+        _require_positive_int_field(event.payload, "rules_event_id")
+    if "wait_seconds" in event.payload and not _is_positive_number(event.payload["wait_seconds"]):
+        raise EventValidationError("payload.wait_seconds must be a positive finite number")
 
 
 def _approval_rule_applied(event: _Event) -> None:
@@ -1056,6 +1072,18 @@ def _approval_rule_applied(event: _Event) -> None:
             "approval.rule_applied must be caused by its rules event"
         )
     _require_bounded_string(payload, "rule", MAX_APPROVAL_PATTERN_CHARS * 2 + 8)
+
+
+def _approval_expired(event: _Event) -> None:
+    payload = event.payload
+    if set(payload) != {"task_id", "assignment_id", "approval_id", "reason"}:
+        raise EventValidationError("approval.expired has an invalid payload shape")
+    for field in ("assignment_id", "approval_id"):
+        _require_bounded_string(payload, field, MAX_APPROVAL_NAME_CHARS * 2)
+    if payload["reason"] not in ("timeout", "stopped"):
+        raise EventValidationError("payload.reason must be timeout or stopped")
+    if event.actor == "pm" or event.caused_by is None:
+        raise EventValidationError("approval.expired requires a worker and caused_by")
 
 
 def _approval_resolved(event: _Event) -> None:
@@ -1161,4 +1189,5 @@ _TASK_VALIDATORS: dict[str, Validator] = {
     "approval.requested": _approval_requested,
     "approval.rule_applied": _approval_rule_applied,
     "approval.resolved": _approval_resolved,
+    "approval.expired": _approval_expired,
 }

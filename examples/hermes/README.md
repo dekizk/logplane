@@ -172,8 +172,10 @@ without credentials or paid calls.
 
 ## Run Hermes as a normal worker
 
-Start the bus and PM as documented in the root README. Create a disposable
-working directory, then start the example worker:
+From the [source checkout](../../README.md#install), run `logplane init`
+once and start `logplane up`. In another terminal with the same environment
+active, create a disposable working directory and start the worker. For a
+non-default port, add `--bus-url` with the URL printed by `logplane up`.
 
 ```sh
 mkdir -p /tmp/logplane-hermes-trial
@@ -196,24 +198,13 @@ the selected model and provider. Use a Hermes version with `--reasoning` in
 `hermes --help`. This option belongs to `run_worker`, not the task submission
 or the separate `live_smoke` command.
 
-Publish a low-risk task in another terminal:
+Submit from the same directory in another terminal. This uses your provider
+account and can incur charges:
 
 ```sh
-curl -X POST http://127.0.0.1:8765/events \
-  -H 'content-type: application/json' \
-  -d '{
-    "topic":"task.created",
-    "actor":"human",
-    "idempotency_key":"hermes-example-1",
-    "payload":{
-      "title":"Summarize the supplied note",
-      "context":{
-        "text":"logplane coordinates work while agents remain replaceable"
-      },
-      "required_capabilities":["hermes"],
-      "retry_policy":{"max_retries":1}
-    }
-  }'
+logplane submit "Summarize the supplied note" --capability hermes --max-retries 1 \
+  --context '{"text":"logplane coordinates work while agents remain replaceable"}'
+logplane tasks
 ```
 
 The adapter asks Hermes to return exactly one of the standard executor JSON
@@ -221,21 +212,18 @@ outcomes. `WorkerRuntime` translates it into `task.completed`, `task.blocked`,
 or `task.attempt_failed`. The adapter also writes bounded model identity,
 duration, outcome type, and Hermes cost/token metadata to the separate
 `telemetry.model.*` stream. The PM never subscribes to these topics.
+If the usage file provides multiple USD amounts, the smoke test and bus
+use the [same cost priority](../../docs/operations.md#agent-limits-and-workflow-budgets):
+`cost_usd`, then `reported_cost_usd`, then `estimated_cost_usd`. Missing or
+null fields are skipped. A reported zero takes precedence over an estimate.
 
-Inspect telemetry for one workflow using the `correlation_id` returned by
-`task.created`:
-
-```sh
-curl 'http://127.0.0.1:8765/events?topics=telemetry.model.started,telemetry.model.completed,telemetry.model.failed&correlation_id=YOUR_CORRELATION_ID'
-```
-
-With the v0.8 editable install, the normal inspection path no longer requires
-raw event JSON:
+Use the task number and workflow ID printed by `submit`. Replace the
+placeholders below with those values:
 
 ```sh
-logplane workflow YOUR_CORRELATION_ID
 logplane task YOUR_TASK_ID
 logplane explain YOUR_TASK_ID
+logplane workflow YOUR_CORRELATION_ID
 logplane --json workflow YOUR_CORRELATION_ID
 ```
 

@@ -170,6 +170,31 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(report.ok, report.to_dict())
         self.assertEqual("Completed", report.outcome_type)
 
+    def test_probe_validates_nested_result_artifacts_like_the_worker(self):
+        digest = "a" * 64
+        valid = {"files": [{"filename": "note.txt", "sha256": digest}],
+                 "artifact": {"kind": "report", "media_type": "text/plain",
+                              "size_bytes": 4, "sha256": digest}}
+        report = check_executor(PythonAgentAdapter(lambda _: Completed("done", valid)))
+        self.assertTrue(report.ok, report.to_dict())
+        invalid = check_executor(PythonAgentAdapter(lambda _: Completed("done", {"sha256": digest})))
+        self.assertFalse(invalid.ok)
+        failure, = [check for check in invalid.checks if check.required and not check.ok]
+        self.assertEqual("outcome validation", failure.name)
+        self.assertIn("file_sha256", failure.detail)
+
+    def test_probe_rejects_unencodable_block_and_failure_text(self):
+        bad = "private\ud800"
+        for outcome in (logplane.Blocked(bad), RetryableFailure(bad, "busy"),
+                        PermanentFailure("invalid", bad)):
+            with self.subTest(outcome=outcome):
+                report = check_executor(PythonAgentAdapter(lambda _: outcome))
+                self.assertFalse(report.ok)
+                failure, = [check for check in report.checks if check.required and not check.ok]
+                self.assertEqual("outcome validation", failure.name)
+                self.assertIn("UTF-8", failure.detail)
+                self.assertNotIn("private", failure.detail)
+
     def test_configured_cli_uses_protocol_v1(self):
         code = (
             "import json,sys; request=json.load(sys.stdin); "

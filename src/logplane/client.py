@@ -444,6 +444,9 @@ class BusClient:
         time-based reconciliation without introducing a second state-mutating
         thread.
 
+        stream_timeout bounds silence between reads. Connecting, writing
+        and acquiring a pool slot retain the ordinary ten-second limit.
+
         The delay before reconnecting doubles after each failed stream, up to
         30 seconds, and returns to one second once the bus is heard from
         again (an event or a keepalive).
@@ -534,7 +537,7 @@ class BusClient:
             f"{self.base_url}/events/stream",
             params=params,
             headers=self._headers,
-            timeout=stream_timeout,
+            timeout=httpx.Timeout(10.0, read=stream_timeout),
         ) as response:
             response.raise_for_status()
             for line in response.iter_lines():

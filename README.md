@@ -1,38 +1,37 @@
 # logplane
 
-**A local control plane for AI agents.** logplane assigns work, recovers from
-crashes, holds risky actions for human approval, and enforces cost caps, and
-it drives all of it from an append-only event log instead of a mutable task
-board.
+**A local control plane for AI agents.** Logplane assigns work, coordinates
+retries and lets you intervene through the CLI. An append-only event log
+tracks what happened, so you don't have to maintain a task board.
 
 ![logplane demo recovery: a worker and the coordinator are killed mid-task, then a new worker finishes the workflow from the log](https://raw.githubusercontent.com/dekizk/logplane/main/docs/demo-recovery.gif)
 
-Agent workflows fail in ordinary ways. A worker crashes mid-task, the
-coordinator restarts, two runners pick up the same job, an agent needs a human
-answer, or a retry repeats an external action. logplane coordinates your agents
-whatever framework each one uses, and records what actually happened as
-immutable events, deriving current state by replaying them. Ownership,
-retries, dependencies, and human decisions are all events, so a crash loses
-nothing and every state can be explained.
+When a worker crashes or the coordinator restarts, Logplane reconstructs
+ownership from committed events. An interrupted attempt may run again.
+For external actions such as payments or deployments, the receiving system
+must deduplicate retries using `assignment.effect_id(...)`.
 
 ### See it in a minute
 
-```sh
-python3 -m venv .venv && . .venv/bin/activate   # Python 3.10+
-python -m pip install logplane
+On macOS or Linux with Python 3.10+, run:
 
-logplane demo recovery       # kill the worker and the coordinator mid-task
-logplane demo approval       # an agent asks before an irreversible tool call
-logplane demo budget         # a cost cap stops new work at the limit
-logplane demo audit-triage   # parallel reviewers, a human severity call,
-                              # findings submitted once despite a crash
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install logplane
+logplane demo recovery
 ```
 
-Each demo starts its own bus, coordinator, and workers as real processes in a
-throwaway directory, narrates what happens, and keeps the history for you to
-inspect. The crashes are real `kill -9`s; the agents are scripted stand-ins, so
-their outputs, token counts, and costs are simulated. None of it touches your other
-logplane data.
+Watch a worker and the coordinator stop mid-task, then see a replacement
+finish the workflow from the log. Each demo uses real processes in a temporary
+directory and scripted agents with simulated usage. No model account, API
+key or `logplane init` is needed.
+
+Other demos: `logplane demo approval` for human decisions, `logplane demo budget`
+for a spending limit, and `logplane demo audit-triage` for parallel reviewers.
+
+To keep your own history, [start a local bus](#run-your-own-bus). To bring
+an existing agent, [choose an integration](#connect-your-own-agent).
 
 <details>
 <summary>Watch <code>logplane demo approval</code>: an agent asks before an irreversible tool call</summary>
@@ -50,8 +49,8 @@ logplane data.
 
 ### What you get
 
-- **Crash recovery by design.** Workers hold leases. A dead worker's attempt is
-  expired and reassigned, and a restarted coordinator rebuilds state by replay.
+- **Crash recovery by design.** The coordinator expires lost leases and
+  reassigns work within the task's retry and worker-loss allowances.
 - **One owner per task.** Only the current attempt can advance a task, and late
   results from a lost worker are rejected.
 - **Dependencies.** Tasks form a DAG, wait for upstream results, and propagate
@@ -116,35 +115,46 @@ in the current directory, so run it in the folder that should keep the bus's
 history. If your default `python3` is older than 3.10, create `.venv` with a
 supported interpreter such as `python3.11`.
 
-To run the examples or work on logplane itself, install from source instead:
+To run repository examples or develop Logplane, use a separate source
+checkout instead. The default branch contains development changes. For
+examples matching an installed release, use its tag when cloning. For
+example, if `logplane --version` reports `0.15.1`, use
+`git clone --branch v0.15.1 https://github.com/dekizk/logplane.git`.
 
 ```sh
-git clone https://github.com/dekizk/logplane.git && cd logplane
+git clone https://github.com/dekizk/logplane.git
+cd logplane
 python3 -m venv .venv && . .venv/bin/activate
 python -m pip install -e .
 ```
 
-Create the environment in `.venv`, not in the repository root. The editable
-install keeps this checkout as the source of the `logplane` command, so rerun
-`python -m pip install -e .` after pulling changes that add modules. Record
-`git rev-parse HEAD` when reporting trial results.
+The editable install runs code from this checkout. Reinstall after changes
+to dependencies or entry points. Record `git rev-parse HEAD` when reporting
+trial results.
 
 ## Run your own bus
 
-Run these in three terminals from the folder where you ran `logplane init`,
-with `.venv` activated in each. `logplane up` runs the bus and the coordinator
-(PM) together and stops both on Ctrl-C. The generated configuration binds only
-to loopback and keeps runtime data, including the bus and PM logs, in the
-ignored `.logplane/` directory.
+Run `logplane init` once in your project folder if you haven't already.
+Open three terminals in that folder and run `. .venv/bin/activate` in each.
+Even if `init` suggests `serve`, use `up` here: it starts **both** the bus
+and the coordinator (PM). The default is loopback only, with history and logs
+in `.logplane/`.
+
+**Terminal 1:** Wait for `logplane is up` and leave it running.
 
 ```sh
-# terminal 1
 logplane up
+```
 
-# terminal 2
+**Terminal 2:** Start a worker and leave it running.
+
+```sh
 logplane demo-worker alice
+```
 
-# terminal 3
+**Terminal 3:** Submit work and save its IDs in this shell.
+
+```sh
 RESPONSE=$(logplane submit "Verify the logplane quick start" --json)
 TASK_ID=$(printf '%s' "$RESPONSE" | python -c \
   'import json,sys; print(json.load(sys.stdin)["payload"]["task_id"])')
@@ -161,9 +171,8 @@ logplane task "$TASK_ID"
 logplane workflow "$CORRELATION_ID"
 ```
 
-The expected state is a healthy schema-v2 bus with one healthy worker and a
-running coordinator, a
-`completed` task whose last attempt belongs to `alice`, and a one-task
+Expect a healthy schema-v2 bus with one healthy worker and a running
+coordinator, a `completed` task whose last attempt belongs to `alice`, and a one-task
 `completed` workflow. The demo worker emits no model telemetry, so
 `tokens not reported` and `cost not reported` are expected rather than errors.
 
@@ -260,51 +269,29 @@ covers every command, scheduling, fairness, budgets, and controls in detail.
 
 ## Connect your own agent
 
-Wrap an existing agent instead of rewriting it. A Python object with `run()`
-becomes a worker:
+Choose the interface your agent already has:
 
-```python
-from logplane import BusClient, Completed, PythonAgentAdapter, WorkerRuntime
+- **Python:** [Run a Python worker](https://github.com/dekizk/logplane/blob/main/docs/integration.md#run-a-python-worker)
+  with the installed package. The walkthrough includes a complete file, a
+  contract check and a task you can run without credentials.
+- **Command line:** [Wrap a CLI](https://github.com/dekizk/logplane/blob/main/docs/integration.md#subprocess-agents)
+  that reads a JSON assignment on stdin and writes one outcome on stdout.
+- **HTTP:** [Connect a service](https://github.com/dekizk/logplane/blob/main/docs/integration.md#http-agents)
+  using the same protocol and a JSON configuration.
 
-class ExistingAgent:
-    def run(self, assignment):
-        result = do_existing_work(
-            goal=assignment.goal,
-            context=assignment.context,
-            idempotency_key=assignment.effect_id("do-existing-work"),
-        )
-        return Completed("agent finished", {"result_ref": result.ref})
-
-bus = BusClient("http://127.0.0.1:8765", actor="existing-agent")
-WorkerRuntime(
-    bus,
-    name="existing-agent",
-    executor=PythonAgentAdapter(ExistingAgent()),
-    capacity=2,
-    capabilities=["python"],
-).run()
-```
-
-Check the contract before connecting it to a live bus:
-
-```sh
-logplane adapter check --python-target my_package.agent:ExistingAgent
-```
-
-CLI and HTTP agents use the same versioned protocol through a small JSON
-config. Pass `assignment.effect_id(...)` as the idempotency key for any
-irreversible external effect, so the receiving system can reject a repeat when a
-task is retried. [Integrating agents](https://github.com/dekizk/logplane/blob/main/docs/integration.md) covers the
-adapters, the safety contract, telemetry, and safe adoption alongside an
-existing system; [`examples/`](https://github.com/dekizk/logplane/blob/main/examples/README.md) has copyable Python, CLI,
-HTTP, and real-agent integrations.
+The [agent examples](https://github.com/dekizk/logplane/blob/main/examples/README.md)
+include Hermes, Claude Code, Codex and OpenClaw. They require the
+[source checkout](#install); installing the wheel alone does not install
+`examples/`.
 
 To see real agents under logplane, the [code review example](https://github.com/dekizk/logplane/blob/main/examples/hermes/README.md#review-a-codebase-with-a-fleet-of-reviewers)
 runs [Hermes Agent](https://github.com/NousResearch/hermes-agent) with your
 own provider in one command. It fans a review of a codebase out to a fleet of
 Hermes reviewers, kills one mid-call, trips and raises a real cost cap, has
 Hermes merge the findings, and files the ones you choose through a Python
-agent, once each. Point it at your own repository:
+agent, once each. **This uses paid model calls and sends selected source
+files to your provider.** Review the example's scope and replace the
+provider, model and path before running it:
 
 ```sh
 python -m examples.hermes.code_review --provider PROVIDER --model MODEL \
@@ -347,6 +334,8 @@ See the [trust model and scope](https://github.com/dekizk/logplane/blob/main/doc
 
 ## Development
 
+From the [source checkout](#install) with its virtual environment active:
+
 ```sh
 python -m pip install -r requirements-dev.txt
 python -m pytest -q
@@ -374,7 +363,9 @@ including the approval-gate and fan-out trials.
 logplane was called agent-bus before v0.13.0; if you used it under that name,
 follow the [migration steps](https://github.com/dekizk/logplane/blob/main/RELEASE_NOTES.md#migrating-from-agent-bus).
 
-Current release: **v0.15.1**, tool-call approvals and recovery from outages, limits and stopped workers. See the
+This source tree targets **v0.16.0**, with fixes for interrupted work,
+tool approvals, usage accounting and artifact recovery. Check
+[PyPI](https://pypi.org/project/logplane/) for published versions. See the
 [release notes](https://github.com/dekizk/logplane/blob/main/RELEASE_NOTES.md) and the [roadmap](https://github.com/dekizk/logplane/blob/main/ROADMAP.md) for the path to
 v1.0. Licensed under the [MIT License](https://github.com/dekizk/logplane/blob/main/LICENSE). Copyright (c) 2026 deki. See
 [credits and acknowledgements](https://github.com/dekizk/logplane/blob/main/CONTRIBUTORS.md).

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections import Counter
+from fractions import Fraction
 from typing import Iterable, Optional
 
 from logplane.projection import (
@@ -18,6 +20,8 @@ from logplane.projection import (
     retry_budget_exhausted,
     retry_grant_used,
 )
+from logplane.scheduling import exact_usd, usd_display_fields
+from logplane.telemetry import model_cost_usd
 
 _UNSET_CANDIDATE = object()
 
@@ -28,7 +32,9 @@ class ProjectionLookupError(LookupError):
 
 def build_projection(events: Iterable[dict]) -> CoordinationProjection:
     """Rebuild the coordination projection from scratch."""
-    return replay_events(events)
+    state = replay_events(events)
+    state.require_resolved_budgets()
+    return state
 
 
 def retries_remaining(task: TaskRecord) -> Optional[int]:
@@ -481,8 +487,8 @@ def explain_task(
             f"Workflow {task.correlation_id} cannot reserve another assignment: "
             f"{budget_block['resource']} budget is exhausted.",
             evidence,
-            **budget_block,
-            accounting=usage,
+            **_display_counts(budget_block),
+            accounting=_display_counts(usage),
         )
 
     active = state.active_workers(now, lease_seconds)
@@ -807,6 +813,7 @@ def workflow_view(
         for event in telemetry_events
         if event.get("correlation_id") == correlation_id
     ]
+    block = state.workflow_budget_block(correlation_id, now, index)
     return {
         "correlation_id": correlation_id,
         "status": status,
@@ -838,8 +845,8 @@ def workflow_view(
             "policy_event_id": (
                 control.policy_event_id if control is not None else None
             ),
-            **state.workflow_budget_usage(correlation_id, index),
-            "blocked": state.workflow_budget_block(correlation_id, now, index),
+            **_display_counts(state.workflow_budget_usage(correlation_id, index)),
+            "blocked": _display_counts(block) if block else None,
         },
         "telemetry": summarize_telemetry(relevant_telemetry),
         "event_ids": sorted(
@@ -946,13 +953,13 @@ def summarize_telemetry(events: Iterable[dict]) -> dict:
         if previous is None or _event_id(event) > _event_id(previous):
             target[key] = event
 
-    usage_totals = {
-        "input_tokens": 0.0,
-        "output_tokens": 0.0,
-        "total_tokens": 0.0,
-        "cost_usd": 0.0,
-        "duration_ms": 0.0,
+    token_totals: dict[str, int | Fraction] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
     }
+    duration_ms: int | Fraction = 0
+    cost_total = Fraction()
     usage_samples = 0
     cost_samples = 0
     by_model: dict[tuple[object, object], dict] = {}
@@ -960,27 +967,18 @@ def summarize_telemetry(events: Iterable[dict]) -> dict:
         payload = event["payload"]
         usage = payload.get("usage")
         usage = usage if isinstance(usage, dict) else {}
-        input_tokens = _number(usage.get("input_tokens")) or 0.0
-        output_tokens = _number(usage.get("output_tokens")) or 0.0
-        total_tokens = _number(usage.get("total_tokens"))
+        input_tokens = _usage_number(usage.get("input_tokens")) or 0
+        output_tokens = _usage_number(usage.get("output_tokens")) or 0
+        total_tokens = _usage_number(usage.get("total_tokens"))
         if total_tokens is None:
             total_tokens = input_tokens + output_tokens
-        cost = _first_number(
-            usage,
-            "reported_cost_usd",
-            "estimated_cost_usd",
-            "cost_usd",
-        )
-        duration = _number(payload.get("duration_ms")) or 0.0
-        usage_totals["input_tokens"] += input_tokens
-        usage_totals["output_tokens"] += output_tokens
-        usage_totals["total_tokens"] += total_tokens
-        usage_totals["duration_ms"] += duration
+        cost = model_cost_usd(usage)
+        token_totals["input_tokens"] += input_tokens
+        token_totals["output_tokens"] += output_tokens
+        token_totals["total_tokens"] += total_tokens
+        duration_ms += _usage_number(payload.get("duration_ms")) or 0
         if usage:
             usage_samples += 1
-        if cost is not None:
-            usage_totals["cost_usd"] += cost
-            cost_samples += 1
         model_key = (payload.get("provider"), payload.get("model"))
         group = by_model.setdefault(
             model_key,
@@ -988,14 +986,17 @@ def summarize_telemetry(events: Iterable[dict]) -> dict:
                 "provider": payload.get("provider"),
                 "model": payload.get("model"),
                 "invocations": 0,
-                "total_tokens": 0.0,
-                "cost_usd": 0.0,
+                "total_tokens": 0,
+                "cost_usd": Fraction(),
             },
         )
         group["invocations"] += 1
         group["total_tokens"] += total_tokens
         if cost is not None:
-            group["cost_usd"] += cost
+            amount = exact_usd(cost)
+            cost_total += amount
+            group["cost_usd"] += amount
+            cost_samples += 1
 
     terminal_model_topics = Counter(
         event.get("topic") for event in model_terminal.values()
@@ -1017,15 +1018,17 @@ def summarize_telemetry(events: Iterable[dict]) -> dict:
             "open": len(set(tool_started) - set(tool_terminal)),
         },
         "usage": {
-            key: _clean_number(value) for key, value in usage_totals.items()
+            **_display_counts(token_totals),
+            **_duration_fields(duration_ms),
+            **usd_display_fields(cost_total, compact=True),
         },
         "usage_samples": usage_samples,
         "cost_samples": cost_samples,
         "by_model": [
             {
                 **group,
-                "total_tokens": _clean_number(group["total_tokens"]),
-                "cost_usd": _clean_number(group["cost_usd"]),
+                **_display_counts({"total_tokens": group["total_tokens"]}),
+                **usd_display_fields(group["cost_usd"], compact=True),
             }
             for _, group in sorted(
                 by_model.items(), key=lambda item: (str(item[0][0]), str(item[0][1]))
@@ -1101,24 +1104,42 @@ def _event_id(event: dict) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
-def _number(value: object) -> Optional[float]:
-    if (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value >= 0
-    ):
-        return float(value)
+def _usage_number(value: object) -> int | Fraction | None:
+    """Never coerce integer counts to float, even alongside fractional readings."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value >= 0:
+        return Fraction(value)
     return None
 
 
-def _first_number(mapping: dict, *keys: str) -> Optional[float]:
-    for key in keys:
-        value = _number(mapping.get(key))
-        if value is not None:
-            return value
-    return None
+def _clean_number(value: int | Fraction) -> int | float:
+    if value.denominator == 1:
+        return value.numerator
+    # Above this point a float has no fractional bits. Round once without
+    # losing the integer part of a large total mixed with fractional usage.
+    if value >= 2**52:
+        return round(value)
+    return round(float(value), 9)
 
 
-def _clean_number(value: float) -> int | float:
-    return int(value) if value.is_integer() else round(value, 9)
+def _display_counts(values: dict) -> dict:
+    """Two JSON-safe integers can sum past Python's decimal conversion limit."""
+    digits = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else 0
+    result = values.copy()
+    for field, value in values.items():
+        if isinstance(value, Fraction):
+            value = result[field] = _clean_number(value)
+        # 10**digits > 2**(3 * digits). Skip the large power for ordinary counts.
+        if digits and isinstance(value, int) and value.bit_length() > 3 * digits:
+            maximum = 10**digits - 1
+            if value > maximum:
+                result[field] = maximum
+                result[field + "_overflow"] = True
+    return result
+
+
+def _duration_fields(duration_ms: int | Fraction) -> dict[str, int | float]:
+    if duration_ms > sys.float_info.max:
+        return {"duration_ms": sys.float_info.max, "duration_ms_overflow": True}
+    return {"duration_ms": _clean_number(duration_ms)}

@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -6,10 +7,21 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.check_release import clean_environment, stop_process, check
+from scripts.check_release import clean_environment, stop_process, check, guide_example
 
 
 class ReleaseCheckTests(unittest.TestCase):
+    def test_guide_example_uses_the_documented_module_and_submission(self):
+        guide = (Path(__file__).resolve().parents[1] / 'docs/integration.md').read_text(encoding='utf-8')
+        source, args = guide_example(guide)
+        self.assertIn('class WordCounter:', source)
+        self.assertIn('logplane adapter check --python-target word_worker:WordCounter', guide)
+        self.assertEqual(['Count words', '--capability', 'word-count', '--context'], args[:-1])
+        self.assertEqual({'text': 'durable logs survive restarts'}, json.loads(args[-1]))
+        for invalid in ('', guide + '\n' + guide):
+            with self.assertRaises(ValueError):
+                guide_example(invalid)
+
     def test_environment_does_not_inherit_developer_bus_or_import_targets(self):
         with patch.dict(os.environ, {'LOGPLANE_URL': 'http://production',
                                     'LOGPLANE_TOKEN': 'secret', 'PYTHONPATH': '/checkout',

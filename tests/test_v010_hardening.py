@@ -12,10 +12,12 @@ from logplane.pm_agent import (
     PM_TOPICS,
     OrderedProjectionCursor,
     PMState,
+    initial_cursor,
     plan_next_emission,
     reconcile,
 )
 from logplane.projection import apply_event, replay_events
+from logplane.projection_store import load_projection, save_projection
 from logplane.runtime import WorkerRuntime
 from tests.test_pm_agent import assigned, created, event, registered
 from tests.test_runtime import FakeBus as RuntimeFakeBus, RuntimeTestCase, assigned_event
@@ -131,6 +133,103 @@ class HardeningDatabaseTests(unittest.TestCase):
         replayed = replay_events(bus.fetch_after(0, list(PM_TOPICS)))
         self.assertEqual(state.tasks[task_id].assignment_id, replayed.tasks[task_id].assignment_id)
         self.assertEqual(state.tasks[task_id].status, replayed.tasks[task_id].status)
+
+    def test_pause_racing_decision_request(self):
+        state, cursor, pm_bus, root, task_id = self._active_workflow("decision-race")
+        task = state.tasks[task_id]
+
+        def block():
+            bus.append_event("task.blocked", "alice", {
+                "task_id": task_id, "assignment_id": task.assignment_id,
+                "worker_instance_id": task.worker_instance_id, "reason": "which target?",
+            }, caused_by=task.assignment_event_id)
+            cursor.catch_up(pm_bus)
+
+        block()
+        self._check_pause_race(cursor, task_id, "decision.needed", "decision_event_id")
+
+        # The recovered question is actionable. A later block has its own
+        # cause, so it still uses the ordinary assignment-scoped key.
+        bus.append_event("decision.made", "human", {
+            "task_id": task_id, "assignment_id": task.assignment_id,
+            "decision_id": task.decision_id, "decision": "staging",
+        }, caused_by=task.decision_event_id)
+        cursor.catch_up(pm_bus)
+        reconcile(state, pm_bus, now=root["ts"], cursor=cursor)
+        self.assertEqual(2, task.attempt)
+        block()
+        plan = plan_next_emission(state, root["ts"])
+        self.assertEqual(f"decision-needed:{task.assignment_id}", plan["idempotency_key"])
+
+    def test_pause_racing_terminal_failure(self):
+        state, cursor, pm_bus, _, task_id = self._active_workflow("failure-race")
+        task = state.tasks[task_id]
+        bus.append_event("task.attempt_failed", "alice", {
+            "task_id": task_id, "assignment_id": task.assignment_id,
+            "worker_instance_id": task.worker_instance_id, "reason": "invalid input",
+            "failure_code": "invalid", "retryable": False,
+        }, caused_by=task.assignment_event_id)
+        cursor.catch_up(pm_bus)
+        self._check_pause_race(cursor, task_id, "task.failed", "failed_event_id")
+
+    def test_pause_racing_dependency_failure(self):
+        state, cursor, pm_bus, root, parent_id = self._active_workflow("dependency-race")
+        child = bus.append_event("task.created", "human", {
+            "title": "child", "depends_on": [parent_id],
+        })
+        bus.append_event("task.cancel_requested", "human", {
+            "task_id": parent_id, "reason": "stop",
+        })
+        cursor.catch_up(pm_bus)
+        cancelled = pm_bus.publish(**plan_next_emission(state, root["ts"]))
+        self.assertEqual("task.cancelled", cancelled["topic"])
+        cursor.catch_up(pm_bus)
+        self._check_pause_race(
+            cursor, child["payload"]["task_id"], "task.dependency_failed",
+            "dependency_failed_event_id",
+        )
+
+    def _check_pause_race(self, cursor, task_id, topic, accepted_id_field):
+        pm_bus = DirectPMBus()
+        now = cursor.latest_event_ts
+        task = cursor.state.tasks[task_id]
+        plan = plan_next_emission(cursor.state, now)
+        self.assertEqual(topic, plan["topic"])
+
+        # Race twice: a single fixed "after resume" key would wedge on the second pause.
+        for _ in range(2):
+            bus.append_event("task.pause_requested", "human", {"task_id": task_id, "reason": "hold"})
+            stale = pm_bus.publish(**plan)
+            self.assertEqual((stale, False), cursor.catch_up(pm_bus)[-1])
+            reconcile(cursor.state, pm_bus, now=now, cursor=cursor)
+            self.assertEqual("paused", task.status)
+            self.assertIsNone(getattr(task, accepted_id_field))
+
+            bus.append_event("task.resume_requested", "human", {"task_id": task_id, "reason": "go"})
+            cursor.catch_up(pm_bus)
+            resumed = pm_bus.publish(**plan_next_emission(cursor.state, now))
+            self.assertEqual("task.resumed", resumed["topic"])
+            cursor.catch_up(pm_bus)
+            plan = plan_next_emission(cursor.state, now)
+            self.assertEqual(stale["payload"], plan["payload"])
+            self.assertEqual(stale["caused_by"], plan["caused_by"])
+            self.assertNotEqual(stale["idempotency_key"], plan["idempotency_key"])
+
+        # Crash after task.resumed but before publication. All three paths must
+        # choose one identity, including a retry after a lost publish response.
+        restarted = initial_cursor(pm_bus)
+        self.assertTrue(save_projection(bus.DB_PATH, load_projection(bus.DB_PATH)))
+        cached = load_projection(bus.DB_PATH)
+        self.assertEqual(cursor.last_event_id, cached.snapshot_event_id)
+        self.assertEqual(plan, plan_next_emission(cached.state, now))
+        self.assertEqual(plan, plan_next_emission(restarted.state, now))
+        (accepted,) = reconcile(restarted.state, pm_bus, now=now, cursor=restarted)
+        self.assertEqual([accepted], reconcile(cursor.state, pm_bus, now=now, cursor=cursor))
+        self.assertEqual(accepted["id"], cursor.last_event_id)
+        self.assertEqual(accepted["id"], getattr(task, accepted_id_field))
+        replayed = initial_cursor(pm_bus)
+        self.assertEqual(vars(cursor.state), vars(replayed.state))
+        self.assertEqual([], reconcile(replayed.state, pm_bus, now=now, cursor=replayed))
 
     def test_workflow_pause_ack_snapshot_survives_concurrent_cancellation_and_restart(self):
         state, cursor, pm_bus, root, task_id = self._active_workflow("cancel-race")

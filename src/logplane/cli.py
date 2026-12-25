@@ -970,6 +970,7 @@ def _doctor(client: ObserverClient, *, now: float, lease_seconds: float) -> dict
     health = client.health()
     events = client.query_all(topics=list(PROJECTION_TOPICS))
     state, invalid_count = _replay_with_ignored_count(events)
+    state.require_resolved_budgets()
     index = state.planning_index()
     selected = state.next_assignment_candidate(now, lease_seconds, index=index)
     workers = worker_views(state, now=now, lease_seconds=lease_seconds, index=index)
@@ -1220,6 +1221,18 @@ def _format_explanation(value: dict) -> str:
     return result
 
 
+def _format_cost(usage: dict) -> str:
+    if usage.get("cost_usd_overflow"):
+        return "cost exceeds display range"
+    return f"${usage.get('cost_usd', 0):.6f}"
+
+
+def _format_tokens(usage: dict, field: str) -> str:
+    if usage.get(field + "_overflow"):
+        return "token count exceeds display range"
+    return f"{usage.get(field, 0)} tokens"
+
+
 def _format_workflow(value: dict) -> str:
     lines = [
         f"Workflow {value['correlation_id']} · {value['status']} · {value['task_count']} tasks"
@@ -1248,8 +1261,8 @@ def _format_workflow(value: dict) -> str:
         )
     budget = value.get("budget", {})
     lines.append(
-        f"  Accounting: {budget.get('tokens', 0)} tokens · "
-        f"${budget.get('cost_usd', 0):.6f} · "
+        f"  Accounting: {_format_tokens(budget, 'tokens')} · "
+        f"{_format_cost(budget)} · "
         f"{budget.get('attempts', 0)} attempts · "
         f"{budget.get('active_reservations', 0)} active reservations"
     )
@@ -1281,12 +1294,12 @@ def _format_usage(telemetry: dict) -> str:
     usage = telemetry["usage"]
     model = telemetry["model"]
     token_text = (
-        f"{usage['total_tokens']} tokens"
+        _format_tokens(usage, "total_tokens")
         if telemetry["usage_samples"]
         else "tokens not reported"
     )
     cost_text = (
-        f"${usage['cost_usd']:.6f}"
+        _format_cost(usage)
         if telemetry["cost_samples"]
         else "cost not reported"
     )

@@ -10,21 +10,24 @@ import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for_futures
+from dataclasses import dataclass
 from typing import Callable, Iterable, Optional, Union
 
 import httpx
 
 from logplane.client import BusClient
+from logplane.event_validation import ArtifactSizeConflict
 from logplane.executors import (
     AssignmentContext,
     Blocked,
     Completed,
     Executor,
+    Outcome,
     PermanentFailure,
     RetryableFailure,
     ensure_outcome,
     json_size,
-    mutable_json,
+    outcome_to_dict,
 )
 from logplane.limits import MAX_INLINE_DEPENDENCY_BYTES, MAX_INLINE_RESULT_BYTES
 from logplane.projection import PMState, PROJECTION_TOPICS, apply_event
@@ -41,11 +44,8 @@ ERROR_EXIT_CODE = 1
 # sends every stream a keepalive after 15s of sending it nothing, so this much
 # silence means the connection is gone.
 STREAM_READ_TIMEOUT_SECONDS = 30.0
-# How long an executor has to return after being told to cancel, by an
-# attempt timeout or by the worker stopping. Past this the worker stops
-# waiting for it: after an attempt timeout it reports the timeout itself and
-# retires, because the slot that executor still occupies cannot be reclaimed;
-# when stopping it lets go of its lease and announces the stop regardless.
+# How long execute() and cancel() have to return after revocation, an
+# attempt timeout or worker shutdown. Only a still-owned timeout is reported.
 ATTEMPT_CANCEL_GRACE_SECONDS = 10.0
 # How long that worker keeps trying to deliver the timeout report before it
 # stops anyway and leaves the task to its lease.
@@ -72,8 +72,18 @@ RUNTIME_TOPICS = (
 )
 
 _PHASE_ACCEPTED = "accepted"
+_PHASE_STARTING = "starting"
 _PHASE_EXECUTING = "executing"
 _PHASE_PUBLISHING_OUTCOME = "publishing_outcome"
+
+
+@dataclass
+class _Cancellation:
+    """One grace period for both calls, independent of assignment ownership."""
+
+    timer: threading.Timer
+    executing: bool = True
+    cancelling: bool = True
 
 
 def _refusal_status(exc: Optional[BaseException]) -> Optional[int]:
@@ -81,6 +91,18 @@ def _refusal_status(exc: Optional[BaseException]) -> Optional[int]:
     if isinstance(exc, httpx.HTTPStatusError) and 400 <= exc.response.status_code < 500:
         return exc.response.status_code
     return None
+
+
+def _executor_error_reason(source: str, exc: BaseException) -> str:
+    reason = f"{source} raised {type(exc).__name__}"
+    if not isinstance(exc, Exception):
+        # Exit and cancellation signals can carry arbitrary application data.
+        return reason
+    try:
+        return f"{reason}: {exc}"
+    except BaseException:
+        # An adapter's exception formatter is itself user code.
+        return reason
 
 
 class WorkerRuntime:
@@ -203,6 +225,7 @@ class WorkerRuntime:
         self._correlation_by_assignment: dict[str, str] = {}
         self._deadline_timers: dict[str, threading.Timer] = {}
         self._attempt_timers: dict[str, threading.Timer] = {}
+        self._cancellations: dict[str, _Cancellation] = {}
         self._timed_out: set[str] = set()
         self._abandoned: set[str] = set()
         self._registered = False
@@ -650,7 +673,8 @@ class WorkerRuntime:
                     event["payload"].get("task_id")
                 )
                 return (
-                    task is not None
+                    not self._admission_state.legacy_budget_reviews
+                    and task is not None
                     and task.status == "assigned"
                     and task.assignment_event_id == target_id
                     and task.assignment_id == event["payload"].get("assignment_id")
@@ -827,6 +851,13 @@ class WorkerRuntime:
         if self._pool is not None:
             self._pool.shutdown(wait=True, cancel_futures=not drain)
         if drain:
+            # A finite stream may end while cancel() is still running after
+            # execute() returned. Wait on the bounded grace, not the hook or
+            # its control lock, before deciding whether this was a clean drain.
+            with self._lock:
+                timers = [pending.timer for pending in self._cancellations.values()]
+            for timer in timers:
+                timer.join()
             if self.stop_event.is_set():
                 self._begin_release().join()
             else:
@@ -888,13 +919,17 @@ class WorkerRuntime:
             self._revoke(assignment_id)
 
     def _heartbeat_loop(self) -> None:
-        while not self._heartbeat_stop.wait(self.heartbeat_seconds):
+        delay = self.heartbeat_seconds
+        retry_used = False
+        while not self._heartbeat_stop.wait(delay):
+            delay = self.heartbeat_seconds
             try:
                 self.bus.publish(
                     "agent.heartbeat",
                     {"name": self.name, "instance_id": self.instance_id},
                 )
                 self._write_confirmed()
+                retry_used = False
             except httpx.HTTPError as exc:
                 refused = _refusal_status(exc)
                 if refused is not None:
@@ -910,8 +945,14 @@ class WorkerRuntime:
                     self.stop()
                     return
                 self._write_failed()
+                # At the defaults a 5s wait + 10s timeout + another 5s wait
+                # consumes the whole lease. Try early once per failure streak.
+                if not retry_used:
+                    delay = min(1.0, self.heartbeat_seconds)
+                    retry_used = True
                 self.log(
-                    f"[{self.name}] heartbeat failed ({exc.__class__.__name__})"
+                    f"[{self.name}] heartbeat failed ({exc.__class__.__name__}); "
+                    f"retrying in {delay:g}s"
                 )
 
     def _execute_assignment(self, assignment: AssignmentContext) -> None:
@@ -931,6 +972,7 @@ class WorkerRuntime:
             )
             if started is None:
                 return
+            outcome: Outcome
             if json_size(assignment.dependencies) > MAX_INLINE_DEPENDENCY_BYTES:
                 if not self._transition_phase(
                     assignment,
@@ -946,27 +988,42 @@ class WorkerRuntime:
                 if not self._transition_phase(
                     assignment,
                     _PHASE_ACCEPTED,
-                    _PHASE_EXECUTING,
+                    _PHASE_STARTING,
                 ):
                     return
-                self.log(
-                    f"[{self.name}] executing task {assignment.task_id} "
-                    f"attempt {assignment.attempt}: {assignment.goal}"
-                )
-                self._arm_attempt_timeout(assignment, lifecycle)
+                # Logging can block while the stream revokes this assignment.
+                # Resolve the adapter and prepare its timeout before the final
+                # ownership check. No callbacks between that check and entry.
+                phase = _PHASE_STARTING
                 try:
-                    outcome = ensure_outcome(self.executor.execute(assignment))
-                except Exception as exc:
-                    reason = f"executor raised {exc.__class__.__name__}: {exc}"
+                    self.log(
+                        f"[{self.name}] executing task {assignment.task_id} "
+                        f"attempt {assignment.attempt}: {assignment.goal}"
+                    )
+                    execute = self.executor.execute
+                    if not self._transition_phase(
+                        assignment,
+                        _PHASE_STARTING,
+                        _PHASE_EXECUTING,
+                        attempt_timer=self._attempt_timer(assignment, lifecycle),
+                    ):
+                        return
+                    phase = _PHASE_EXECUTING
+                    outcome = ensure_outcome(execute(assignment))
+                except BaseException as exc:
+                    # This is a pool thread, not run()'s signal handler. Even
+                    # sys.exit() here ends only the call, not the worker.
+                    source = "executor" if phase == _PHASE_EXECUTING else "execution setup"
+                    reason = _executor_error_reason(source, exc)
                     if self.unexpected_exceptions_retryable:
                         outcome = RetryableFailure("executor_exception", reason)
                     else:
                         outcome = PermanentFailure("executor_exception", reason)
                 if not self._transition_phase(
                     assignment,
-                    _PHASE_EXECUTING,
+                    phase,
                     _PHASE_PUBLISHING_OUTCOME,
-                    check_deadline=False,
+                    check_deadline=phase == _PHASE_STARTING,
                 ):
                     return
                 # Read only now: the timer marks an attempt timed out while it
@@ -978,16 +1035,28 @@ class WorkerRuntime:
                     # whatever the cancelled executor handed back.
                     outcome = self._attempt_timeout_outcome()
 
+            if isinstance(outcome, Completed) and json_size(outcome.result) > MAX_INLINE_RESULT_BYTES:
+                outcome = PermanentFailure(
+                    "result_too_large",
+                    "executor result exceeds the inline coordination limit",
+                )
+
+            # Validate before any write, including block reasons and failure
+            # codes. A refused lifecycle write is still a worker-level error.
+            try:
+                fields = outcome_to_dict(outcome)
+            except ValueError as exc:
+                self._publish_attempt_failed(
+                    assignment, lifecycle,
+                    PermanentFailure("invalid_executor_output", f"invalid result: {exc}"),
+                )
+                return
+
             if isinstance(outcome, Completed):
-                if json_size(outcome.result) > MAX_INLINE_RESULT_BYTES:
-                    outcome = PermanentFailure(
-                        "result_too_large",
-                        "executor result exceeds the inline coordination limit",
-                    )
-                else:
-                    payload = {**lifecycle, "summary": outcome.summary}
-                    if outcome.result:
-                        payload["result"] = mutable_json(outcome.result)
+                payload = {**lifecycle, "summary": outcome.summary}
+                if fields["result"]:
+                    payload["result"] = fields["result"]
+                try:
                     self._publish_while_owned(
                         assignment_id,
                         "task.completed",
@@ -995,7 +1064,16 @@ class WorkerRuntime:
                         caused_by=assignment.assignment_event_id,
                         idempotency_key=f"completed:{assignment_id}",
                     )
-                    return
+                except ArtifactSizeConflict:
+                    # Only the bus can compare this result with prior events.
+                    # The refused completion was rolled back, so it is safe to
+                    # report one failure under the same ownership fence.
+                    self._publish_attempt_failed(
+                        assignment, lifecycle,
+                        PermanentFailure("invalid_executor_output",
+                                         "invalid result: artifact size conflicts with an earlier event"),
+                    )
+                return
 
             if isinstance(outcome, Blocked):
                 self._publish_while_owned(
@@ -1008,10 +1086,27 @@ class WorkerRuntime:
                 return
 
             self._publish_attempt_failed(assignment, lifecycle, outcome)
+        except BaseException as exc:
+            # The pool stores uncaught errors on the Future. Forgetting it
+            # while still heartbeating would strand this assignment forever.
+            # A lifecycle write may already have committed: do not invent a
+            # second outcome. Let the coordinator recover from the log.
+            with self._lock:
+                if (self.stop_event.is_set() or assignment_id not in self._owned
+                        or assignment_id in self._abandoned):
+                    return
+                self._stopping_on_failure(exc)
+                self._accepting = False
+                self.stop_event.set()
+            self.stop()
+            self.log(
+                f"[{self.name}] unexpected {type(exc).__name__} while handling "
+                f"{assignment_id}; stopping this worker"
+            )
         finally:
             with self._lock:
                 abandoned = assignment_id in self._abandoned
-            # An abandoned attempt is being reported by _attempt_abandoned,
+            # An abandoned timeout is being reported by the grace timer,
             # which still needs the ownership record this would remove.
             if not abandoned:
                 self._forget_assignment(assignment_id)
@@ -1054,6 +1149,7 @@ class WorkerRuntime:
             self._task_by_assignment.pop(assignment_id, None)
             self._correlation_by_assignment.pop(assignment_id, None)
             self._timed_out.discard(assignment_id)
+            self._cancel_part_finished_locked(assignment_id)
             timers = (
                 self._deadline_timers.pop(assignment_id, None),
                 self._attempt_timers.pop(assignment_id, None),
@@ -1069,30 +1165,20 @@ class WorkerRuntime:
             f"{self.attempt_timeout_seconds:g}-second limit",
         )
 
-    def _arm_attempt_timeout(self, assignment: AssignmentContext, lifecycle: dict) -> None:
+    def _attempt_timer(self, assignment: AssignmentContext, lifecycle: dict) -> Optional[threading.Timer]:
         if self.attempt_timeout_seconds is None:
-            return
+            return None
         timer = threading.Timer(
             self.attempt_timeout_seconds,
             self._attempt_timeout_elapsed,
             args=(assignment, lifecycle),
         )
         timer.daemon = True
-        with self._lock:
-            if assignment.assignment_id not in self._owned:
-                return
-            self._attempt_timers[assignment.assignment_id] = timer
-        timer.start()
+        return timer
 
     def _attempt_timeout_elapsed(self, assignment: AssignmentContext, lifecycle: dict) -> None:
         """The limit has passed: cancel the executor and give it a grace period."""
         assignment_id = assignment.assignment_id
-        grace = threading.Timer(
-            ATTEMPT_CANCEL_GRACE_SECONDS,
-            self._attempt_abandoned,
-            args=(assignment, lifecycle),
-        )
-        grace.daemon = True
         with self._lock:
             if (
                 self.stop_event.is_set()
@@ -1101,38 +1187,69 @@ class WorkerRuntime:
             ):
                 return
             self._timed_out.add(assignment_id)
-            self._attempt_timers[assignment_id] = grace
+            self._attempt_timers.pop(assignment_id, None)
+            self._cancel_running_locked(assignment_id, timeout=(assignment, lifecycle))
         self.log(
             f"[{self.name}] attempt timeout ({self.attempt_timeout_seconds:g}s) "
             f"reached: {assignment_id}; cancelling"
         )
-        # Started first: a cancel() that blocks must not postpone the grace.
+
+    def _cancel_running_locked(
+        self, assignment_id: str, *, timeout: Optional[tuple[AssignmentContext, dict]] = None,
+        call_hook: bool = True,
+    ) -> None:
+        # Neither the stream reader nor the grace timer may wait on adapter code.
+        grace = threading.Timer(
+            ATTEMPT_CANCEL_GRACE_SECONDS, self._cancel_grace_elapsed,
+            args=(assignment_id, timeout),
+        )
+        grace.daemon = True
+        self._cancellations[assignment_id] = _Cancellation(grace, cancelling=call_hook)
         grace.start()
-        self._cancel_executor(assignment_id)
+        if not call_hook:
+            return
+        threading.Thread(
+            target=self._run_cancel_hook, args=(assignment_id,),
+            name=f"{self.name}-cancel", daemon=True,
+        ).start()
 
-    def _attempt_abandoned(self, assignment: AssignmentContext, lifecycle: dict) -> None:
-        """The executor ignored cancellation: retire this worker.
+    def _run_cancel_hook(self, assignment_id: str) -> None:
+        try:
+            self._cancel_executor(assignment_id)
+        finally:
+            with self._lock:
+                self._cancel_part_finished_locked(assignment_id, hook=True)
 
-        Its thread is still inside execute(), so the slot cannot be reused. A
-        worker that kept heartbeating would be handed assignments it could
-        never start. So it takes no more work from this moment, tries for a
-        bounded time to report the timeout, and stops whether or not that got
-        through: the lease running out frees its tasks if nothing else does.
-        The lease is renewed no further when this attempt was the only work;
-        with other assignments still running it is kept until stop() has
-        cancelled them, so they are not reassigned while they run here.
-        """
-        assignment_id = assignment.assignment_id
+    def _cancel_part_finished_locked(self, assignment_id: str, *, hook: bool = False) -> None:
+        pending = self._cancellations.get(assignment_id)
+        if pending is None:
+            return
+        if hook:
+            pending.cancelling = False
+        else:
+            pending.executing = False
+        if not pending.executing and not pending.cancelling:
+            self._cancellations.pop(assignment_id)
+            pending.timer.cancel()
+
+    def _cancel_grace_elapsed(
+        self, assignment_id: str, timeout: Optional[tuple[AssignmentContext, dict]]
+    ) -> None:
+        """Retire a worker whose execution slot or adapter control lock is stuck."""
         with self._lock:
-            if (
-                self.stop_event.is_set()
-                or assignment_id not in self._owned
-                or self._assignment_phases.get(assignment_id) != _PHASE_EXECUTING
-            ):
+            pending = self._cancellations.pop(assignment_id, None)
+            if pending is None or self.stop_event.is_set():
                 return
-            # From here the executor's eventual return is discarded.
-            self._assignment_phases[assignment_id] = _PHASE_PUBLISHING_OUTCOME
-            self._abandoned.add(assignment_id)
+            if timeout is not None and pending.executing and assignment_id in self._owned:
+                # From here the executor's eventual return is discarded.
+                self._assignment_phases[assignment_id] = _PHASE_PUBLISHING_OUTCOME
+                self._abandoned.add(assignment_id)
+            else:
+                # Ownership was revoked or execute() already returned. Do not
+                # report a second outcome or wait another grace for this call.
+                timeout = None
+                self._futures.pop(assignment_id, None)
+                self.stop_event.set()
             self._accepting = False
             # Record the failure cause before any concurrent stop() can
             # announce agent.stopped, so requested stays False.
@@ -1143,6 +1260,19 @@ class WorkerRuntime:
         # only work, stop renewing immediately.
         if not has_other_work:
             self._heartbeat_stop.set()
+        if timeout is None:
+            self.stop()
+            self.log(
+                f"[{self.name}] executor or cancel hook did not stop within "
+                f"{ATTEMPT_CANCEL_GRACE_SECONDS:g}s of cancellation: {assignment_id}; "
+                "stopping this worker"
+            )
+            return
+        self._report_abandoned_timeout(*timeout)
+
+    def _report_abandoned_timeout(self, assignment: AssignmentContext, lifecycle: dict) -> None:
+        """Report a still-owned timeout for a bounded time, then stop regardless."""
+        assignment_id = assignment.assignment_id
         # First, so the retry of this very task is not sent back here.
         self._announce_stopping()
         self.log(
@@ -1204,6 +1334,9 @@ class WorkerRuntime:
                 self._write_confirmed()
                 return sent
             except httpx.HTTPStatusError as exc:
+                if (topic == "task.completed" and exc.response.status_code == 422
+                        and exc.response.headers.get("X-Logplane-Error") == ArtifactSizeConflict.code):
+                    raise ArtifactSizeConflict("artifact size conflict") from exc
                 if 400 <= exc.response.status_code < 500:
                     self.log(
                         f"[{self.name}] bus rejected {topic} with "
@@ -1244,6 +1377,7 @@ class WorkerRuntime:
         target: str,
         *,
         check_deadline: bool = True,
+        attempt_timer: Optional[threading.Timer] = None,
     ) -> bool:
         assignment_id = assignment.assignment_id
         expired = False
@@ -1254,6 +1388,11 @@ class WorkerRuntime:
                 or self._assignment_phases.get(assignment_id) != expected
             ):
                 return False
+            if attempt_timer is not None:
+                # The timer callback takes this same lock. It cannot see a
+                # half-started attempt or miss a very short timeout.
+                self._attempt_timers[assignment_id] = attempt_timer
+                attempt_timer.start()
             if (
                 check_deadline
                 and assignment.deadline_at is not None
@@ -1262,14 +1401,16 @@ class WorkerRuntime:
                 expired = True
             else:
                 self._assignment_phases[assignment_id] = target
+                if expected == _PHASE_EXECUTING:
+                    self._cancel_part_finished_locked(assignment_id)
         if expired:
             self._deadline_elapsed(assignment_id)
             return False
         return True
 
     def _deadline_elapsed(self, assignment_id: str) -> None:
-        self.log(f"[{self.name}] assignment deadline reached: {assignment_id}")
         self._revoke(assignment_id)
+        self.log(f"[{self.name}] assignment deadline reached: {assignment_id}")
 
     def _revoke(self, assignment_id: object) -> None:
         if not isinstance(assignment_id, str):
@@ -1282,6 +1423,18 @@ class WorkerRuntime:
             self._correlation_by_assignment.pop(assignment_id, None)
             phase = self._assignment_phases.pop(assignment_id, None)
             future = self._futures.get(assignment_id)
+            # A running timeout already owns cancellation and its original
+            # grace deadline. Revocation only takes away permission to report.
+            cancel_on_stop = False
+            if phase == _PHASE_STARTING and not self.stop_event.is_set():
+                # Preparation occupies a slot but there is no adapter call to cancel.
+                self._cancel_running_locked(assignment_id, call_hook=False)
+            elif phase == _PHASE_EXECUTING and assignment_id not in self._timed_out:
+                if self.stop_event.is_set():
+                    # Worker release already supervises its own cleanup thread.
+                    cancel_on_stop = True
+                else:
+                    self._cancel_running_locked(assignment_id)
             timers = (
                 self._deadline_timers.pop(assignment_id, None),
                 self._attempt_timers.pop(assignment_id, None),
@@ -1289,13 +1442,10 @@ class WorkerRuntime:
         for timer in timers:
             if timer is not None:
                 timer.cancel()
-        cancelled_before_start = False
-        if future is not None:
-            cancelled_before_start = future.cancel()
-            if cancelled_before_start:
-                with self._lock:
-                    self._futures.pop(assignment_id, None)
-        if not cancelled_before_start and phase == _PHASE_EXECUTING:
+        if future is not None and future.cancel():
+            with self._lock:
+                self._futures.pop(assignment_id, None)
+        if cancel_on_stop:
             self._cancel_executor(assignment_id)
 
     def _cancel_executor(self, assignment_id: str) -> None:
@@ -1303,7 +1453,8 @@ class WorkerRuntime:
         if callable(cancel):
             try:
                 with self._executor_control_lock:
-                    cancel(assignment_id)
+                    if not self._executor_closed:
+                        cancel(assignment_id)
             except Exception as exc:
                 self.log(
                     f"[{self.name}] executor cancellation failed for "

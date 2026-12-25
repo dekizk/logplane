@@ -14,7 +14,8 @@ import stat
 import time
 from pathlib import Path
 
-from logplane.artifacts import validate_artifact_ref
+from logplane.artifacts import collect_artifact_refs
+from logplane.topics import TELEMETRY_TOPICS
 
 
 class RecoveryError(ValueError):
@@ -44,26 +45,14 @@ def _references(conn):
     refs = {}
     count = 0
     head = 0
-    for row in conn.execute('SELECT id,payload FROM events ORDER BY id'):
+    for row in conn.execute('SELECT id,topic,payload FROM events ORDER BY id'):
         count += 1
         head = row['id']
         try:
-            pending = [json.loads(row['payload'])]
-            while pending:
-                item = pending.pop()
-                if isinstance(item, dict):
-                    # A digest-looking custom reference cannot silently become
-                    # garbage merely because it uses an unfamiliar wrapper.
-                    if 'sha256' in item:
-                        ref = validate_artifact_ref({key: item[key] for key in
-                            ('sha256', 'size_bytes', 'media_type', 'kind')})
-                        previous = refs.get(ref['sha256'])
-                        if previous and previous['size_bytes'] != ref['size_bytes']:
-                            raise ValueError('conflicting sizes for one artifact digest')
-                        refs[ref['sha256']] = ref
-                    pending.extend(item.values())
-                elif isinstance(item, list):
-                    pending.extend(item)
+            payload = json.loads(row['payload'])
+            if not isinstance(payload, dict):
+                raise RecoveryError('event payload must be a JSON object')
+            collect_artifact_refs(payload, refs, telemetry=row['topic'] in TELEMETRY_TOPICS)
         except (ValueError, KeyError, TypeError, RecursionError) as exc:
             raise RecoveryError(f"cannot safely classify artifact references at event {head}: {exc}") from exc
     return refs, count, head
@@ -268,7 +257,8 @@ def restore(bundle, destination):
     try:
         bus.DB_PATH = destination / 'events.db'
         with bus.db() as conn:
-            for table in ('coordination_snapshot', 'task_identity', 'external_origin_claims', 'task_supersession_claims'):
+            for table in ('coordination_snapshot', 'task_identity', 'external_origin_claims',
+                          'task_supersession_claims', 'artifact_sizes'):
                 conn.execute(f'DROP TABLE IF EXISTS {table}')
         bus.init_db()
     finally:

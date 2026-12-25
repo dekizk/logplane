@@ -152,13 +152,57 @@ class RuntimeOutcomeTests(RuntimeTestCase):
                 if isinstance(outcome, PermanentFailure):
                     self.assertFalse(final["payload"]["retryable"])
 
+    def test_invalid_artifacts_are_permanent_without_publishing_private_results(self):
+        ref = {"sha256": "a" * 64, "kind": "report", "size_bytes": 3, "media_type": "text/plain"}
+        for result in (
+            {"sha256": "a" * 64},
+            {"nested": [{"artifact": {"file": "private.txt", "sha256": "a" * 64}}]},
+            {"artifacts": [{**ref, "size_bytes": -1}]},
+            {"first": ref, "second": [{**ref, "size_bytes": 4}]},
+        ):
+            with self.subTest(result=result):
+                bus = self.run_outcome(Completed("private summary", result),
+                                       unexpected_exceptions_retryable=True)
+                self.assertEqual(["agent.registered", "task.started", "task.attempt_failed"],
+                                 [e["topic"] for e in bus.published])
+                failure = bus.published[-1]
+                self.assertEqual("invalid_executor_output", failure["payload"]["failure_code"])
+                self.assertFalse(failure["payload"]["retryable"])
+                self.assertEqual(10, failure["caused_by"])
+                self.assertNotIn("private", str(failure))
+                self.assertNotIn(ref["sha256"], str(failure))
+
+    def test_oversized_result_keeps_its_existing_failure_code(self):
+        bus = self.run_outcome(Completed("large", {"data": "x" * 16384}))
+        failure = bus.published[-1]["payload"]
+        self.assertEqual("result_too_large", failure["failure_code"])
+        self.assertFalse(failure["retryable"])
+
+    def test_unencodable_outcomes_never_reach_the_http_client(self):
+        bad = "private\ud800"
+        for outcome in (
+            Completed(bad), Completed("ok", {"items": [bad]}), Blocked(bad),
+            RetryableFailure(bad, "busy", retry_after_seconds=10),
+            RetryableFailure("busy", bad), PermanentFailure(bad, "stop"),
+            PermanentFailure("invalid", bad),
+        ):
+            with self.subTest(outcome=outcome):
+                bus = self.run_outcome(outcome, unexpected_exceptions_retryable=True)
+                failure = bus.published[-1]
+                self.assertEqual("task.attempt_failed", failure["topic"])
+                self.assertEqual("invalid_executor_output", failure["payload"]["failure_code"])
+                self.assertIn("UTF-8", failure["payload"]["reason"])
+                self.assertFalse(failure["payload"]["retryable"])
+                self.assertNotIn("retry_after_seconds", failure["payload"])
+                self.assertNotIn("private", str(failure))
+
     def test_unexpected_exception_policy_is_explicit(self):
         class Broken:
             def execute(self, assignment):
-                raise RuntimeError("boom")
+                raise error
 
-        for retryable in (False, True):
-            with self.subTest(retryable=retryable):
+        for error in (RuntimeError("boom"), SystemExit(2), KeyboardInterrupt()):
+            for retryable in (False, True):
                 bus = FakeBus([assigned_event()])
                 runtime = WorkerRuntime(
                     bus,
@@ -170,6 +214,9 @@ class RuntimeOutcomeTests(RuntimeTestCase):
                     log=lambda message: None,
                 )
                 runtime.run()
+                self.assertEqual(0, runtime.exit_code)
+                self.assertEqual("task.attempt_failed", bus.published[-1]["topic"])
+                self.assertIn(type(error).__name__, bus.published[-1]["payload"]["reason"])
                 self.assertEqual(
                     retryable,
                     bus.published[-1]["payload"]["retryable"],
@@ -178,6 +225,30 @@ class RuntimeOutcomeTests(RuntimeTestCase):
                     "executor_exception",
                     bus.published[-1]["payload"]["failure_code"],
                 )
+
+    def test_unexpected_publication_error_retires_worker_without_a_second_outcome(self):
+        class LostReceiptBus(FakeBus):
+            def publish(self, topic, payload, **kwargs):
+                event = super().publish(topic, payload, **kwargs)
+                if topic == lost_topic:
+                    raise RuntimeError("unexpected error after the write")
+                return event
+
+        for lost_topic, outcome in (
+            ("task.started", Completed("never started")),
+            ("task.completed", Completed("done")),
+            ("task.attempt_failed", PermanentFailure("bad", "stop")),
+        ):
+            with self.subTest(topic=lost_topic):
+                bus = LostReceiptBus([assigned_event()])
+                worker = WorkerRuntime(bus, name="alice", instance_id="alice-1",
+                                       executor=StaticExecutor(outcome), log=lambda _: None)
+                worker.run()
+                self.assertEqual(1, worker.exit_code)
+                stopped, = [e for e in bus.published if e["topic"] == "agent.stopped"]
+                self.assertFalse(stopped["payload"]["requested"])
+                expected = ["task.started"] if lost_topic == "task.started" else ["task.started", lost_topic]
+                self.assertEqual(expected, [e["topic"] for e in bus.published if e["topic"].startswith("task.")])
 
     def test_subscription_starts_at_registration_and_uses_runtime_topics(self):
         bus = self.run_outcome(Completed("done"))
@@ -218,6 +289,37 @@ class RuntimeOutcomeTests(RuntimeTestCase):
         runtime.run()
         self.assertTrue(runtime.stop_event.is_set())
         self.assertEqual(0, executor.calls)
+
+    def run_refused_completion(self, status, headers):
+        class RejectingBus(FakeBus):
+            def publish(self, topic, payload, **kwargs):
+                if topic == "task.completed":
+                    request = httpx.Request("POST", "http://bus/events")
+                    response = httpx.Response(status, request=request, headers=headers)
+                    raise httpx.HTTPStatusError("refused", request=request, response=response)
+                return super().publish(topic, payload, **kwargs)
+
+        bus = RejectingBus([assigned_event()])
+        worker = WorkerRuntime(bus, name="alice", instance_id="alice-1",
+                               executor=StaticExecutor(Completed("ok", {"value": 42})),
+                               heartbeat_seconds=100, log=lambda _: None)
+        worker.run()
+        return worker, bus
+
+    def test_only_an_explicit_size_conflict_on_completion_is_a_local_failure(self):
+        worker, bus = self.run_refused_completion(422, {"X-Logplane-Error": "artifact_size_conflict"})
+        self.assertEqual(0, worker.exit_code)
+        self.assertEqual(["agent.registered", "task.started", "task.attempt_failed"],
+                         [event["topic"] for event in bus.published])
+        self.assertEqual("invalid_executor_output", bus.published[-1]["payload"]["failure_code"])
+
+    def test_refusal_of_a_valid_completion_is_not_reclassified_as_bad_output(self):
+        for status, headers in ((422, {}), (422, {"X-Logplane-Error": "other"}),
+                                (409, {"X-Logplane-Error": "artifact_size_conflict"})):
+            with self.subTest(status=status, headers=headers):
+                worker, bus = self.run_refused_completion(status, headers)
+                self.assertEqual(1, worker.exit_code)
+                self.assertNotIn("task.attempt_failed", [event["topic"] for event in bus.published])
 
     def test_dependency_references_are_resolved_for_the_executor(self):
         completion = {
@@ -631,6 +733,95 @@ class RuntimeOwnershipTests(RuntimeTestCase):
         run_thread.join(2)
         self.assertFalse(run_thread.is_alive())
         self.assertEqual(0, executor.calls)
+
+    def test_revocation_during_start_log_never_hands_work_to_the_executor(self):
+        for topic, payload in (
+            ("task.cancel_requested", {"task_id": 1}),
+            ("task.pause_requested", {"task_id": 1}),
+            ("workflow.pause_requested", {}),
+            ("task.created", {"task_id": 2, "supersedes_task_id": 1}),
+            ("task.assignment_expired", {"assignment_id": "task:1:attempt:1",
+                                         "worker_instance_id": "alice-1"}),
+            ("task.deadline_exceeded", {"task_id": 1, "last_assignment_id": "task:1:attempt:1"}),
+            ("agent.registered", {"name": "alice", "instance_id": "alice-2"}),
+            ("shutdown", {}),
+        ):
+            with self.subTest(topic=topic):
+                entered, release = threading.Event(), threading.Event()
+                calls = []
+
+                class Executor:
+                    def execute(self, assignment):
+                        calls.append("execute")
+                        return Completed("unexpected")
+
+                    def cancel(self, assignment_id):
+                        calls.append("cancel")
+
+                def log(message):
+                    if "executing task" in message:
+                        entered.set()
+                        release.wait(3)
+
+                bus = FakeBus()
+                worker = WorkerRuntime(bus, name="alice", instance_id="alice-1",
+                                       executor=Executor(), log=log, attempt_timeout_seconds=30)
+
+                def events():
+                    yield assigned_event()
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        if topic == "shutdown":
+                            worker.stop()
+                        else:
+                            worker.process_event({"topic": topic, "payload": payload,
+                                                  "correlation_id": "workflow-one"})
+                    finally:
+                        release.set()
+
+                worker.run(events())
+                self.assertEqual([], calls)
+                self.assertEqual(["task.started"], [e["topic"] for e in bus.published
+                                                     if e["topic"].startswith("task.")])
+                self.assertEqual(0, worker.active_count)
+                self.assertEqual({}, worker._attempt_timers)
+                self.assertEqual({}, worker._cancellations)
+
+    def test_deadline_rechecked_after_start_log_even_if_timer_has_not_fired(self):
+        now = 1000.0
+        calls = []
+
+        class Executor:
+            def execute(self, assignment):
+                calls.append(assignment.assignment_id)
+                return Completed("unexpected")
+
+        def log(message):
+            nonlocal now
+            if "executing task" in message:
+                now = 1060.0
+
+        bus = FakeBus([assigned_event(deadline_at=1060.0)])
+        worker = WorkerRuntime(bus, name="alice", instance_id="alice-1", executor=Executor(), log=log)
+        with patch("logplane.runtime.time.time", side_effect=lambda: now):
+            worker.run()
+        self.assertEqual([], calls)
+        self.assertEqual(["agent.registered", "task.started"], [e["topic"] for e in bus.published])
+        self.assertEqual({}, worker._deadline_timers)
+
+    def test_startup_error_before_executor_entry_reports_one_failure(self):
+        bus = FakeBus([assigned_event()])
+        executor = StaticExecutor(Completed("unexpected"))
+        worker = WorkerRuntime(bus, name="alice", instance_id="alice-1", executor=executor,
+                               log=lambda _: None, attempt_timeout_seconds=30)
+        with patch.object(threading.Timer, "start", side_effect=RuntimeError("timer unavailable")), \
+                patch.object(executor, "execute") as execute:
+            worker.run()
+        execute.assert_not_called()
+        self.assertEqual(["agent.registered", "task.started", "task.attempt_failed"],
+                         [event["topic"] for event in bus.published])
+        self.assertIn("timer unavailable", bus.published[-1]["payload"]["reason"])
+        self.assertEqual({}, worker._attempt_timers)
 
     def test_replayed_assignment_is_not_executed_after_cleanup(self):
         completed = threading.Event()

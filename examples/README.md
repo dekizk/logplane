@@ -1,14 +1,16 @@
 # Agent examples
 
-This directory contains optional examples of connecting existing agents to the
-framework-neutral contract in `executors.py`. Nothing under `examples/` is
-imported by the logplane core, and example-specific dependencies do not belong
-in the core requirements files.
+These examples come with the source checkout or source distribution. Run
+them from its root, with the [editable install](../README.md#install) active.
+If you installed only the wheel, start with the [standalone Python
+walkthrough](../docs/integration.md#run-a-python-worker) instead. Nothing
+under `examples/` is imported by the Logplane core.
 
 Each example should:
 
 - implement the public `Executor` protocol;
-- let `WorkerRuntime` own registration, leases, retries, and lifecycle events;
+- let `WorkerRuntime` handle registration, heartbeats and outcomes, and the
+  coordinator schedule retries;
 - keep agent-specific prompts, configuration, and cancellation here;
 - use fake-agent tests so the standard suite needs no credentials or paid API;
 - document the authority granted to the external agent;

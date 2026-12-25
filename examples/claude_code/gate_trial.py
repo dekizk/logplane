@@ -242,6 +242,13 @@ def verify_gate(events: list[dict], *, wait_task: int, commit_task: int, timeout
     left = wait.get((REQUEST, "wait_add"))
     wait_outcome = blocked_after(wait_task, left)
     wait_elapsed = wait_outcome["ts"] - left["ts"] if wait_outcome else None
+    # A blocked task alone does not prove the live hook closed its request.
+    expired = left is not None and wait_outcome is not None and any(
+        e["actor"] == WORKER and e.get("caused_by") == left["id"]
+        and left["id"] < e["id"] < wait_outcome["id"]
+        and e["payload"].get("approval_id") == left["payload"]["approval_id"]
+        and e["payload"].get("reason") == "timeout"
+        for e in task_events(events, wait_task, "approval.expired"))
     push = commit.get((RULE, "push"))
     # A late answer may be observed after the valid prefix; never count it as an expiry.
     answered = left is not None and any(
@@ -253,7 +260,7 @@ def verify_gate(events: list[dict], *, wait_task: int, commit_task: int, timeout
             delay is not None and delay > timeout and left is not None and wait_outcome is not None),
         "unanswered_call_was_denied_after_the_wait": (
             wait_error is None and wait_elapsed is not None and wait_elapsed >= approval_wait - 1
-            and not answered),
+            and expired and not answered),
         "denied_call_never_ran": "?? WAIT.md" in repository.get("status_after_wait_task", "").splitlines(),
         "expired_request_could_not_be_answered": (
             left is not None and not answered and expired_answer is not None
@@ -561,7 +568,8 @@ def main(argv=None) -> int:
         except Exception:
             pass
         harness.stop_all()
-        approval_events = [e for e in events if e["topic"] in APPROVAL_EVENTS]
+        # Rule setup alone is not evidence that the hook ran.
+        approval_events = [e for e in events if e["topic"] in (*APPROVAL_EVENTS, "approval.expired")]
         (root / "events.json").write_text(json.dumps(events, indent=2) + "\n")
         (root / "approval-events.json").write_text(json.dumps(approval_events, indent=2) + "\n")
         (root / "summary.json").write_text(json.dumps(evidence, indent=2) + "\n")

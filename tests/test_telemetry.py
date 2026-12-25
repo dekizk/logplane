@@ -5,7 +5,7 @@ from pathlib import Path
 from logplane import bus
 from logplane.artifacts import ArtifactStore
 from logplane.executors import AssignmentContext
-from logplane.telemetry import BusTelemetrySink, ProducerIdentity
+from logplane.telemetry import BusTelemetrySink, ProducerIdentity, model_cost_usd
 from logplane.topics import COORDINATION_TOPICS, TELEMETRY_TOPICS
 
 
@@ -39,6 +39,29 @@ class FakeBus:
         }
         self.events.append(event)
         return event
+
+
+class ModelCostTests(unittest.TestCase):
+    def test_first_non_null_cost_wins_including_zero(self):
+        for usage, expected in (
+            ({}, None),
+            ({"cost_usd": None, "reported_cost_usd": None, "estimated_cost_usd": None}, None),
+            ({"cost_usd": None, "estimated_cost_usd": 0.05}, 0.05),
+            ({"reported_cost_usd": None, "estimated_cost_usd": 0.05}, 0.05),
+            ({"cost_usd": None, "reported_cost_usd": 0.02, "estimated_cost_usd": 0.05}, 0.02),
+            ({"cost_usd": None, "reported_cost_usd": 0, "estimated_cost_usd": 0.05}, 0),
+            ({"cost_usd": 0, "reported_cost_usd": 0.02, "estimated_cost_usd": 0.05}, 0),
+        ):
+            with self.subTest(usage=usage):
+                self.assertEqual(expected, model_cost_usd(usage))
+
+    def test_invalid_non_null_cost_does_not_fall_back(self):
+        for invalid in (-1, False, "0.02", float("inf"), float("nan"), 10**400):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(model_cost_usd({"cost_usd": invalid, "reported_cost_usd": 0.05}))
+                self.assertIsNone(model_cost_usd({
+                    "cost_usd": None, "reported_cost_usd": invalid, "estimated_cost_usd": 0.05,
+                }))
 
 
 class TelemetrySinkTests(unittest.TestCase):
@@ -172,18 +195,15 @@ class TelemetryBusContractTests(unittest.TestCase):
                         producer=event["producer"],
                     )
 
-        with self.assertRaisesRegex(bus.EventValidationError, "duration_ms"):
-            bus.append_event(
-                "telemetry.model.completed",
-                "hermes",
-                {
-                    **event["payload"],
-                    "duration_ms": float("nan"),
-                    "usage": {},
-                },
-                caused_by=event["id"],
-                producer=event["producer"],
-            )
+        for duration in (float("nan"), float("inf"), -1, True, 10**350):
+            with self.subTest(duration=duration), self.assertRaisesRegex(bus.EventValidationError, "duration_ms"):
+                bus.append_event(
+                    "telemetry.model.completed",
+                    "hermes",
+                    {**event["payload"], "duration_ms": duration, "usage": {}},
+                    caused_by=event["id"],
+                    producer=event["producer"],
+                )
 
     def test_bus_sink_round_trips_idempotent_model_and_tool_lifecycles(self):
         root = bus.append_event(

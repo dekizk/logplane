@@ -8,9 +8,12 @@ import os
 import stat
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from logplane.limits import MAX_ARTIFACT_BYTES
+
+_REF_FIELDS = frozenset({"sha256", "size_bytes", "media_type", "kind"})
+_REF_SLOTS = frozenset({"artifact", "artifacts", "artifact_ref", "artifact_refs"})
 
 
 class ArtifactError(ValueError):
@@ -21,20 +24,15 @@ class ArtifactIntegrityError(ArtifactError):
     """Stored bytes no longer match their immutable reference."""
 
 
+def _valid_digest(value: object) -> bool:
+    return (isinstance(value, str) and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value))
+
+
 def validate_artifact_ref(value: object) -> dict[str, object]:
-    if not isinstance(value, Mapping) or set(value) != {
-        "sha256",
-        "size_bytes",
-        "media_type",
-        "kind",
-    }:
+    if not isinstance(value, Mapping) or set(value) != _REF_FIELDS:
         raise ArtifactError("artifact reference has an invalid shape")
-    digest = value.get("sha256")
-    if (
-        not isinstance(digest, str)
-        or len(digest) != 64
-        or any(character not in "0123456789abcdef" for character in digest)
-    ):
+    if not _valid_digest(value.get("sha256")):
         raise ArtifactError("artifact sha256 must be a lowercase SHA-256 digest")
     size_bytes = value.get("size_bytes")
     if (
@@ -56,6 +54,72 @@ def validate_artifact_ref(value: object) -> dict[str, object]:
         ):
             raise ArtifactError(f"artifact {field} must be a non-empty string")
     return dict(value)
+
+
+def _file_checksum(item: dict) -> bool:
+    # A file observation is evidence about a file, not a request to open it.
+    # A complete reference (including one of kind "file") always takes priority.
+    if "media_type" in item or item.get("kind", "file") != "file" or not _valid_digest(item["sha256"]):
+        return False
+    if "size_bytes" in item and (type(item["size_bytes"]) is not int or item["size_bytes"] < 0):
+        return False
+    if item.get("kind") == "file" and "size_bytes" in item:
+        return True
+    return any(isinstance(item.get(key), str) and item[key].strip()
+               for key in ("file", "filename", "path"))
+
+
+def collect_artifact_refs(
+    payload: dict, refs: dict[str, dict[str, object]], *, telemetry: bool = False
+) -> None:
+    """Collect from decoded JSON, validating every occurrence before deduplication."""
+    if telemetry:
+        # Old bundles can have extra wrapper fields. Require every declared
+        # entry to contain a complete reference, even if its digest is missing.
+        entries = payload.get("artifacts", [])
+        if not isinstance(entries, list) or any(
+            not isinstance(ref, dict) or not _REF_FIELDS.issubset(ref) for ref in entries
+        ):
+            raise ArtifactError("telemetry artifacts must be an array of complete references")
+    for ref in iter_artifact_refs(payload):
+        digest = str(ref["sha256"])
+        previous = refs.get(digest)
+        if previous is not None and previous["size_bytes"] != ref["size_bytes"]:
+            raise ArtifactError("conflicting sizes for one artifact digest")
+        refs[digest] = ref
+
+
+def iter_artifact_refs(
+    payload: dict, *, skip_malformed: bool = False,
+) -> Iterator[dict[str, object]]:
+    """Visit every reference. Only index backfill may skip malformed legacy
+    metadata; valid siblings and children must still be indexed.
+    """
+    pending: list[tuple[object, bool]] = [(payload, False)]
+    while pending:
+        item, declared = pending.pop()
+        if isinstance(item, list):
+            pending.extend((child, declared) for child in item if isinstance(child, (dict, list)))
+        elif isinstance(item, dict):
+            if _REF_FIELDS.issubset(item):
+                try:
+                    ref = validate_artifact_ref({key: item[key] for key in _REF_FIELDS})
+                except ArtifactError:
+                    if not skip_malformed:
+                        raise
+                else:
+                    yield ref
+            elif not skip_malformed and declared and {"size_bytes", "media_type", "kind"}.issubset(item):
+                raise ArtifactError("artifact reference is missing sha256")
+            elif not skip_malformed and "sha256" in item and (declared or not _file_checksum(item)):
+                missing = ", ".join(sorted(_REF_FIELDS.difference(item)))
+                raise ArtifactError(
+                    f"ambiguous sha256 object: missing {missing}; supply a complete artifact "
+                    "reference or use file_sha256 for a plain checksum"
+                )
+            # A metadata object can itself contain a separate, real reference.
+            pending.extend((child, key in _REF_SLOTS) for key, child in item.items()
+                           if isinstance(child, (dict, list)))
 
 
 class ArtifactStore:
@@ -177,10 +241,9 @@ class ArtifactStore:
             information = path.stat()
         except FileNotFoundError as exc:
             raise ArtifactIntegrityError("referenced artifact is missing") from exc
-        expected_size = int(reference["size_bytes"])
         if not stat.S_ISREG(information.st_mode):
             raise ArtifactIntegrityError("artifact must be a regular file")
-        if information.st_size != expected_size:
+        if information.st_size != reference["size_bytes"]:
             raise ArtifactIntegrityError("artifact size does not match its reference")
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         if digest != reference["sha256"]:
